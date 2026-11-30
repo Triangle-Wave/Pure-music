@@ -5,9 +5,19 @@ description: Pure Music 更新日志，自 2.0.0 起按版本折叠。
 
 # 更新日志
 
-从 **2.0.0** 起。每个版本默认折叠，点版本号展开。最新：**2.3.43**。
+从 **2.0.0** 起。每个版本默认折叠，点版本号展开。最新：**2.3.44**。
 
 完整发布页：[GitHub](https://github.com/Triangle-Wave/Pure-music/releases)（未配置 Gitee 镜像）
+
+<details>
+<summary><strong>2.3.44</strong></summary>
+
+**统计**
+
+- 「常听艺术家」的歌手头像与艺术家页统一：优先显示在线歌手头像，已在艺术家页选择的头像会在统计页同步生效。
+- 本地回退优先读取专辑文件夹封面，不再显示系统通用音乐图标。
+
+</details>
 
 <details>
 <summary><strong>2.3.43</strong></summary>
