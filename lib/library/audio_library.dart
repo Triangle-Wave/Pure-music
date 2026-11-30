@@ -4213,6 +4213,17 @@ class Artist {
     final cached = _pictureCache?.target;
     if (cached != null) return cached;
     if (path == null) return null;
+    final folderCover = await works.first._getFolderCover(
+      width: 200,
+      height: 200,
+    );
+    if (folderCover != null) {
+      if (primaryPath == path) {
+        _pictureCache = WeakReference(folderCover);
+        _pictureCachePath = path;
+      }
+      return folderCover;
+    }
     final data = await CoverImageCache.instance.get(
       path: path,
       modified: works.first.modified,
@@ -4257,12 +4268,18 @@ class Artist {
     if (path == null) return null;
     final cached = cachedThumbnailPicture(size: size);
     if (cached != null) return cached;
-    final data = await CoverImageCache.instance.get(
-      path: path,
-      modified: works.first.modified,
+    final folderCover = await works.first._getFolderCover(
       width: size,
       height: size,
     );
+    final data =
+        folderCover ??
+        await CoverImageCache.instance.get(
+          path: path,
+          modified: works.first.modified,
+          width: size,
+          height: size,
+        );
     if (data != null && primaryPath == path) {
       _retainThumbnail(size, path, data);
     }
@@ -4285,12 +4302,14 @@ class Artist {
       AudioLibrary.instance._touchCollectionThumbnail(this, size);
       return retained;
     }
-    final cached = CoverImageCache.instance.getCached(
-      path: path,
-      modified: works.first.modified,
-      width: size,
-      height: size,
-    );
+    final cached =
+        works.first._getCachedFolderCover(width: size, height: size) ??
+        CoverImageCache.instance.getCached(
+          path: path,
+          modified: works.first.modified,
+          width: size,
+          height: size,
+        );
     if (cached != null) {
       _retainThumbnail(size, path, cached);
     }

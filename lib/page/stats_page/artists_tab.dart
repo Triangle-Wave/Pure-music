@@ -5,8 +5,11 @@ import 'package:material_symbols_icons/symbols.dart';
 import 'package:pure_music/component/motion.dart';
 import 'package:pure_music/component/scroll_aware_future_builder.dart';
 import 'package:pure_music/component/stacked_list_view.dart';
+import 'package:pure_music/core/artist_avatar.dart';
 import 'package:pure_music/core/design_tokens.dart';
+import 'package:pure_music/core/settings.dart';
 import 'package:pure_music/library/audio_library.dart';
+import 'package:pure_music/services/online_album/online_artist_image_service.dart';
 import 'package:pure_music/page/stats_page/stats_shared.dart';
 
 /// 艺术家·专辑 tab：常听艺术家与常听专辑的横向货架。
@@ -254,11 +257,18 @@ class ArtistsTab extends StatelessWidget {
     if (isArtist) {
       final artist = AudioLibrary.instance.artistCollection[item.name];
       final hasWorks = artist != null && artist.works.isNotEmpty;
-      identity = '${artist?.primaryPath ?? item.name}|48';
+      identity =
+          '${artist?.primaryPath ?? item.name}|48|'
+          '${OnlineArtistImageService.instance.selectionRevision}|'
+          '${AppSettings.instance.onlineArtistImageEnabled}';
       cached = hasWorks ? artist.cachedThumbnailPicture(size: 48) : null;
-      load = () => hasWorks
-          ? artist.thumbnailPicture(size: 48)
-          : Future<ImageProvider?>.value(null);
+      load = () => resolveArtistAvatar(
+            artistName: item.name,
+            localPicture: hasWorks
+                ? () => artist!.thumbnailPicture(size: 48)
+                : () => Future<ImageProvider?>.value(null),
+            fallbackToOnline: hasWorks,
+          );
     } else {
       final album = AudioLibrary.instance.albumCollection[item.name];
       final hasWorks = album != null && album.works.isNotEmpty;
@@ -273,7 +283,19 @@ class ArtistsTab extends StatelessWidget {
       initialData: cached,
       future: load,
       builder: (context, snapshot) {
-        if (snapshot.data == null) return placeholderBox;
+        if (snapshot.data == null) {
+          if (isArtist && snapshot.connectionState != ConnectionState.done) {
+            return Container(
+              width: 48,
+              height: 48,
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerHighest.withValues(alpha: 0.22),
+                shape: BoxShape.circle,
+              ),
+            );
+          }
+          return placeholderBox;
+        }
         final image = Image(
           image: snapshot.data!,
           width: 48,

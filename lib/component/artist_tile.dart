@@ -4,6 +4,7 @@ import 'package:pure_music/library/audio_library.dart';
 import 'package:pure_music/component/motion.dart';
 import 'package:pure_music/component/online_candidate_dialog.dart';
 import 'package:pure_music/component/scroll_aware_future_builder.dart';
+import 'package:pure_music/core/artist_avatar.dart';
 import 'package:pure_music/core/log/app_log.dart';
 import 'package:pure_music/page/uni_page.dart';
 import 'package:pure_music/core/design_tokens.dart';
@@ -384,42 +385,14 @@ class _ArtistTileState extends State<ArtistTile> {
     );
   }
 
-  Future<ImageProvider?> _picture(bool hasWorks) async {
-    try {
-      final preferred = await OnlineArtistImageService.instance
-          .preferredImageFor(widget.artist.name);
-      if (preferred != null) return preferred;
-    } catch (error) {
-      log.library.warn(
-        'artist_tile_preferred_picture_failed',
-        '艺术家在线头像选择读取失败',
-        fields: {'error': error.runtimeType.toString()},
-      );
-    }
-    if (!hasWorks) return null;
-    try {
-      final local = await widget.artist.thumbnailPicture(size: 48);
-      if (local != null) return local;
-    } catch (error) {
-      log.library.warn(
-        'artist_tile_local_picture_failed',
-        '艺术家本地封面读取失败',
-        fields: {'error': error.runtimeType.toString()},
-      );
-    }
-    try {
-      final online = await OnlineArtistImageService.instance.imageFor(
-        widget.artist.name,
-      );
-      return online;
-    } catch (error) {
-      log.library.warn(
-        'artist_tile_online_picture_failed',
-        '艺术家在线头像读取失败',
-        fields: {'error': error.runtimeType.toString()},
-      );
-      return null;
-    }
+  Future<ImageProvider?> _picture(bool hasWorks) {
+    return resolveArtistAvatar(
+      artistName: widget.artist.name,
+      localPicture: hasWorks
+          ? () => widget.artist.thumbnailPicture(size: 48)
+          : () => Future<ImageProvider?>.value(null),
+      fallbackToOnline: hasWorks,
+    );
   }
 
 
