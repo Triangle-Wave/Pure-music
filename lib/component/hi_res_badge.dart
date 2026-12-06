@@ -68,6 +68,22 @@ class _RasterBadge extends StatelessWidget {
   final String label;
   final double widthRatio;
 
+  Widget _content({
+    required double badgeWidth,
+    required double badgeHeight,
+    required ui.Image? image,
+  }) {
+    if (image == null) {
+      return SizedBox(width: badgeWidth, height: badgeHeight);
+    }
+    return RawImage(
+      image: image,
+      width: badgeWidth,
+      height: badgeHeight,
+      fit: BoxFit.contain,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -81,6 +97,22 @@ class _RasterBadge extends StatelessWidget {
           devicePixelRatio: dpr,
           widthRatio: widthRatio,
         );
+        final (completed, image) = lookupCompletedBadge(
+          assetName: assetName,
+          size: pixelSize,
+        );
+        // 已完成（含失败记录为 null）时同步渲染，跳过 FutureBuilder 与中间占位帧。
+        if (completed) {
+          return Semantics(
+            label: label,
+            image: true,
+            child: _content(
+              badgeWidth: badgeWidth,
+              badgeHeight: badgeHeight,
+              image: image,
+            ),
+          );
+        }
         // rasterizeBadge 是带首次填充的缓存查找，同一 key 返回同一个 Future。
         final future = rasterizeBadge(assetName: assetName, size: pixelSize);
         return Semantics(
@@ -90,14 +122,10 @@ class _RasterBadge extends StatelessWidget {
             future: future,
             builder: (_, snapshot) {
               final image = snapshot.data;
-              if (image == null) {
-                return SizedBox(width: badgeWidth, height: badgeHeight);
-              }
-              return RawImage(
+              return _content(
+                badgeWidth: badgeWidth,
+                badgeHeight: badgeHeight,
                 image: image,
-                width: badgeWidth,
-                height: badgeHeight,
-                fit: BoxFit.contain,
               );
             },
           ),

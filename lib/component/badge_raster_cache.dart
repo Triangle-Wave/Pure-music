@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:flutter_svg/flutter_svg.dart' show SvgAssetLoader, vg;
@@ -44,16 +45,44 @@ String badgeRasterCacheKey(
 final Map<String, Future<ui.Image?>> _badgeRasterCache =
     <String, Future<ui.Image?>>{};
 
+/// 已完成结果的同步旁路：命中后无需再走 FutureBuilder 的 then → setState → 占位帧。
+/// 失败的结果以 null 写入，避免同一尺寸反复尝试栅格化。
+final Map<String, ui.Image?> _badgeRasterCompleted =
+    <String, ui.Image?>{};
+
+/// 查询已完成徽标；返回 containsKey 区分「命中 null（失败）」与「未命中」。
+(bool, ui.Image?) lookupCompletedBadge({
+  required String assetName,
+  required BadgeRasterSize size,
+}) {
+  final key = badgeRasterCacheKey(assetName, size.width, size.height);
+  final exists = _badgeRasterCompleted.containsKey(key);
+  return (exists, exists ? _badgeRasterCompleted[key] : null);
+}
+
 /// 首次调用把 SVG 栅格化为位图，后续按 asset 与像素尺寸复用同一个 Future。
 Future<ui.Image?> rasterizeBadge({
   required String assetName,
   required BadgeRasterSize size,
 }) {
   final key = badgeRasterCacheKey(assetName, size.width, size.height);
-  return _badgeRasterCache.putIfAbsent(
-    key,
-    () => _rasterizeBadge(assetName, size),
-  );
+  return _badgeRasterCache.putIfAbsent(key, () {
+    final future = _rasterizeBadge(assetName, size);
+    // 每个缓存键只注册一次：完成时写入同步旁路，失败（null）同样记录。
+    unawaited(future.then(
+      (image) => _badgeRasterCompleted[key] = image,
+      onError: (error, stackTrace) {
+        _badgeRasterCompleted[key] = null;
+        log.app.warn(
+          'badge-raster',
+          '徽标同步旁路写入失败: $key',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      },
+    ));
+    return future;
+  });
 }
 
 Future<ui.Image?> _rasterizeBadge(String assetName, BadgeRasterSize size) async {

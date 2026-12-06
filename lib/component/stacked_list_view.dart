@@ -143,6 +143,38 @@ int maxExtentGridCrossAxisCount({
   );
 }
 
+/// 堆叠行的过渡进度数据。
+typedef _StackedProgress = ({
+  double topProgress,
+  double bottomProgress,
+  double progress,
+});
+
+/// 计算堆叠行的过渡进度，供各视图短路判断与 [StackedItemTransform] 复用。
+_StackedProgress _stackedProgressValues({
+  required double itemTop,
+  required double itemExtent,
+  required double viewportHeight,
+}) {
+  // 过渡区取 2 倍行高，让缩放淡出更从容。
+  final transitionExtent = itemExtent * 2.0;
+
+  // 顶部滚出进度：行顶滚出越多值越大。
+  final topProgress = (-itemTop / transitionExtent).clamp(0.0, 1.0);
+  // 底部进入进度：行底未进入视口的部分占比。
+  final bottomProgress =
+      ((itemTop - (viewportHeight - itemExtent)) / transitionExtent).clamp(
+        0.0,
+        1.0,
+      );
+
+  return (
+    topProgress: topProgress,
+    bottomProgress: bottomProgress,
+    progress: math.max(topProgress, bottomProgress),
+  );
+}
+
 /// 堆叠滚动效果列表。
 ///
 /// 滚动时，滚出视口顶部的行逐渐缩小并淡出（像卡片被压到后面），
@@ -209,11 +241,25 @@ class StackedListView extends StatelessWidget {
     final position = attached.first;
     final viewportHeight = position.viewportDimension;
     if (viewportHeight < itemExtent * 2) return child;
+    final itemTop = index * itemExtent - position.pixels;
+    final values = _stackedProgressValues(
+      itemTop: itemTop,
+      itemExtent: itemExtent,
+      viewportHeight: viewportHeight,
+    );
+    if (values.progress <= 0.0) return child;
+    if (values.progress >= 1.0) {
+      // 隐藏滚出视口的内容，但保留行高，避免列表滚动范围被压缩。
+      return SizedBox(height: itemExtent, child: const SizedBox.shrink());
+    }
     return StackedItemTransform(
-      itemTop: index * itemExtent - position.pixels,
+      itemTop: itemTop,
       itemExtent: itemExtent,
       viewportHeight: viewportHeight,
       child: child,
+      precomputedTopProgress: values.topProgress,
+      precomputedBottomProgress: values.bottomProgress,
+      precomputedProgress: values.progress,
     );
   }
 }
@@ -398,11 +444,25 @@ class StackedGridView extends StatelessWidget {
     final position = attached.first;
     final viewportHeight = position.viewportDimension;
     if (viewportHeight < mainAxisStep * 2) return child;
+    final itemTop = row * mainAxisStep - position.pixels;
+    final values = _stackedProgressValues(
+      itemTop: itemTop,
+      itemExtent: mainAxisStep,
+      viewportHeight: viewportHeight,
+    );
+    if (values.progress <= 0.0) return child;
+    if (values.progress >= 1.0) {
+      // 隐藏滚出视口的内容，但保留行高，避免列表滚动范围被压缩。
+      return SizedBox(height: mainAxisStep, child: const SizedBox.shrink());
+    }
     return StackedItemTransform(
-      itemTop: row * mainAxisStep - position.pixels,
+      itemTop: itemTop,
       itemExtent: mainAxisStep,
       viewportHeight: viewportHeight,
       child: child,
+      precomputedTopProgress: values.topProgress,
+      precomputedBottomProgress: values.bottomProgress,
+      precomputedProgress: values.progress,
     );
   }
 }
@@ -467,6 +527,9 @@ class StackedItemTransform extends StatelessWidget {
     required this.itemExtent,
     required this.viewportHeight,
     required this.child,
+    this.precomputedTopProgress,
+    this.precomputedBottomProgress,
+    this.precomputedProgress,
   });
 
   /// 行顶相对视口顶部的偏移（滚出顶部为负，视口下方为正）。
@@ -475,21 +538,33 @@ class StackedItemTransform extends StatelessWidget {
   final double viewportHeight;
   final Widget child;
 
+  /// 调用方预先算好的进度，传入后 [build] 不再重复计算；
+  /// [StackedSliverItem] 等未预计算的调用方留空，由 [build] 按同样公式计算。
+  final double? precomputedTopProgress;
+  final double? precomputedBottomProgress;
+  final double? precomputedProgress;
+
   @override
   Widget build(BuildContext context) {
-    // 过渡区取 2 倍行高，让缩放淡出更从容。
-    final transitionExtent = itemExtent * 2.0;
-
-    // 顶部滚出进度：行顶滚出越多值越大。
-    final topProgress = (-itemTop / transitionExtent).clamp(0.0, 1.0);
-    // 底部进入进度：行底未进入视口的部分占比。
-    final bottomProgress =
-        ((itemTop - (viewportHeight - itemExtent)) / transitionExtent).clamp(
-          0.0,
-          1.0,
-        );
-
-    final progress = math.max(topProgress, bottomProgress);
+    final double topProgress;
+    final double bottomProgress;
+    final double progress;
+    if (precomputedProgress != null &&
+        precomputedTopProgress != null &&
+        precomputedBottomProgress != null) {
+      topProgress = precomputedTopProgress!;
+      bottomProgress = precomputedBottomProgress!;
+      progress = precomputedProgress!;
+    } else {
+      final values = _stackedProgressValues(
+        itemTop: itemTop,
+        itemExtent: itemExtent,
+        viewportHeight: viewportHeight,
+      );
+      topProgress = values.topProgress;
+      bottomProgress = values.bottomProgress;
+      progress = values.progress;
+    }
     if (progress <= 0.0) return child;
     if (progress >= 1.0) {
       // 隐藏滚出视口的内容，但保留行高，避免列表滚动范围被压缩。

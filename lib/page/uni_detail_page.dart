@@ -175,6 +175,24 @@ class _UniDetailPageState<P, S, T> extends State<UniDetailPage<P, S, T>> {
   Map<String, int> _alphabetSectionIndexes = const {};
   double _contentViewportWidth = 0;
 
+  /// 折叠进度处于静止区间（完全展开/完全折叠）时复用的头部 widget。
+  /// 滚动期间 [AnimatedBuilder] 每帧重建会重新执行 builder，命中缓存后
+  /// 返回同一个 widget 实例，Element 走 identical 快速路径，避免每帧
+  /// 重新计算封面尺寸、阴影与副标题透明度。
+  Widget? _staticHeaderCache;
+
+  /// 缓存对应的折叠进度端点：-1 表示无缓存，0 表示完全展开，1 表示完全折叠。
+  double _staticHeaderCacheProgress = -1;
+
+  /// 缓存对应的多选态，多选切换时头部操作区不同，必须失效重建。
+  bool? _staticHeaderCacheMultiSelect;
+
+  void _invalidateStaticHeaderCache() {
+    _staticHeaderCache = null;
+    _staticHeaderCacheProgress = -1;
+    _staticHeaderCacheMultiSelect = null;
+  }
+
   bool get _hasTertiaryContent =>
       canShowRelatedContentTab(widget.tertiaryContent?.length ?? 0);
 
@@ -350,6 +368,7 @@ class _UniDetailPageState<P, S, T> extends State<UniDetailPage<P, S, T>> {
 
   @override
   void dispose() {
+    _invalidateStaticHeaderCache();
     _searchController.dispose();
     _secondaryScrollController.dispose();
     _tertiaryScrollController.dispose();
@@ -358,8 +377,17 @@ class _UniDetailPageState<P, S, T> extends State<UniDetailPage<P, S, T>> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 主题亮度与 MediaQuery（compact/宽度）变化时头部外观可能改变，
+    // 失效静态缓存，避免返回过期封面阴影或标题形态。
+    _invalidateStaticHeaderCache();
+  }
+
+  @override
   void didUpdateWidget(covariant UniDetailPage<P, S, T> oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _invalidateStaticHeaderCache();
     final resolvedSortMethod = resolveSortMethod(
       widget.pref,
       widget.sortMethods,
@@ -514,6 +542,10 @@ class _UniDetailPageState<P, S, T> extends State<UniDetailPage<P, S, T>> {
     List<Widget> actions,
     MultiSelectController<S>? multiSelectController,
   ) {
+    // 只有 State.build（或多选切换）重新执行才会走到这里；滚动仅触发下方
+    // AnimatedBuilder 的局部重建。因此在入口失效缓存即可跟随数据变化，
+    // 又不会在滚动期间清掉缓存。
+    _invalidateStaticHeaderCache();
     return ListenableBuilder(
       listenable: AppSettings.listMotionNotifier,
       builder: (context, _) {
@@ -542,14 +574,47 @@ class _UniDetailPageState<P, S, T> extends State<UniDetailPage<P, S, T>> {
           subtitleExtra: widget.subtitleExtra,
         );
         if (!_enableHeaderCollapse(context)) {
-          return buildHeader(0);
+          return _cachedStaticHeader(0, buildHeader, multiSelectController);
         }
         return AnimatedBuilder(
           animation: _activeScrollController,
-          builder: (context, _) => buildHeader(_headerCollapseProgress),
+          builder: (context, _) {
+            final progress = _headerCollapseProgress;
+            // 静止区间：clamp 边界处端点形态与逐帧计算的 lerp 结果完全相等。
+            if (progress <= 0) {
+              return _cachedStaticHeader(0, buildHeader, multiSelectController);
+            }
+            if (progress >= 1) {
+              return _cachedStaticHeader(1, buildHeader, multiSelectController);
+            }
+            // 过渡区间保持逐帧与现状一致。
+            return buildHeader(progress);
+          },
         );
       },
     );
+  }
+
+  /// 返回指定端点的静态头部 widget。滚动期间命中缓存后直接复用同一个
+  /// widget 实例，Element 走 identical 快速路径，不再执行封面 lerp、
+  /// BoxShadow 构造与副标题 heightFactor/Opacity 的每帧布局。
+  Widget _cachedStaticHeader(
+    double progress,
+    Widget Function(double) buildHeader,
+    MultiSelectController<S>? multiSelectController,
+  ) {
+    final multiSelect = multiSelectController?.enableMultiSelectView ?? false;
+    final cached = _staticHeaderCache;
+    if (cached != null &&
+        _staticHeaderCacheProgress == progress &&
+        _staticHeaderCacheMultiSelect == multiSelect) {
+      return cached;
+    }
+    final header = buildHeader(progress);
+    _staticHeaderCache = header;
+    _staticHeaderCacheProgress = progress;
+    _staticHeaderCacheMultiSelect = multiSelect;
+    return header;
   }
 
   Widget _buildResultBody({

@@ -23,6 +23,14 @@ class CurrentPlaylistView extends StatefulWidget {
 class _CurrentPlaylistViewState extends State<CurrentPlaylistView> {
   final playbackService = PlayService.instance.playbackService;
   late final ScrollController scrollController;
+  /// 切歌/队列变更的刷新信号。高亮值在条目 build 时从 service 实时读取：
+  /// playlistNotifier 通知时 _playlistIndex 尚未更新，缓存下标会陈旧。
+  late final ValueNotifier<int> _highlightRevision;
+  List<Audio>? _cachedSource;
+  List<_PlaylistEntry>? _cachedEntries;
+  List<int>? _cachedLayout;
+  List<Audio>? _cachedLayoutSource;
+  List<ConcertSection>? _cachedLayoutSections;
   bool _isReordering = false;
 
   double _songScrollOffset(int songIndex) {
@@ -55,18 +63,28 @@ class _CurrentPlaylistViewState extends State<CurrentPlaylistView> {
     });
   }
 
+  void _refreshHighlight() {
+    if (!mounted) return;
+    _highlightRevision.value++;
+    // 演出头的幕/进度文本与排序模式高亮仍依赖 build，仅在对应模式下重建。
+    if (ConcertSession.instance.isActive || _isReordering) setState(() {});
+  }
+
   void _onNowPlayingChanged() {
-    if (mounted) setState(() {});
+    _refreshHighlight();
     _scheduleToNowPlaying();
   }
 
   void _onPlaylistChanged() {
+    // _setPlaylist 的通知早于 _playlistIndex 更新，下一帧再刷新以读到新下标。
+    WidgetsBinding.instance.addPostFrameCallback((_) => _refreshHighlight());
     _scheduleToNowPlaying(animate: false);
   }
 
   @override
   void initState() {
     super.initState();
+    _highlightRevision = ValueNotifier<int>(0);
     scrollController = ScrollController(
       initialScrollOffset: _songScrollOffset(playbackService.playlistIndex),
     );
@@ -197,12 +215,56 @@ class _CurrentPlaylistViewState extends State<CurrentPlaylistView> {
     );
   }
 
+  List<_PlaylistEntry> _entriesFor(List<Audio> source) {
+    final cached = _cachedEntries;
+    if (cached != null && identical(_cachedSource, source)) return cached;
+    final entries = [
+      for (var index = 0; index < source.length; index++)
+        _PlaylistEntry.fromAudio(index: index, audio: source[index]),
+    ];
+    _cachedSource = source;
+    _cachedEntries = entries;
+    return entries;
+  }
+
+  List<int> _layoutFor(List<Audio> source, List<ConcertSection> sections) {
+    if (sections.isEmpty) return _plainLayoutFor(source.length);
+    final cached = _cachedLayout;
+    if (cached != null &&
+        identical(_cachedLayoutSource, source) &&
+        identical(_cachedLayoutSections, sections)) {
+      return cached;
+    }
+    final layout = concertQueueLayout(source.length, sections);
+    _cachedLayoutSource = source;
+    _cachedLayoutSections = sections;
+    _cachedLayout = layout;
+    return layout;
+  }
+
+  List<int> _plainLayoutFor(int length) {
+    final cached = _cachedLayout;
+    if (cached != null &&
+        _cachedLayoutSource == null &&
+        _cachedLayoutSections == null &&
+        cached.length == length) {
+      return cached;
+    }
+    final layout = [for (var index = 0; index < length; index++) index];
+    _cachedLayoutSource = null;
+    _cachedLayoutSections = null;
+    _cachedLayout = layout;
+    return layout;
+  }
+
   Widget _playlistList(List<Audio> playlist, ColorScheme scheme) {
     final session = ConcertSession.instance;
-    final showActs = session.isActive && session.sections.isNotEmpty;
+    final sections = session.sections;
+    final showActs = session.isActive && sections.isNotEmpty;
     final layout = showActs
-        ? concertQueueLayout(playlist.length, session.sections)
-        : [for (var index = 0; index < playlist.length; index++) index];
+        ? _layoutFor(playlist, sections)
+        : _plainLayoutFor(playlist.length);
+    final entries = _entriesFor(playlist);
     return ListView.builder(
       controller: scrollController,
       itemCount: layout.length,
@@ -214,16 +276,19 @@ class _CurrentPlaylistViewState extends State<CurrentPlaylistView> {
       itemBuilder: (context, index) {
         final value = layout[index];
         if (value < 0) {
-          final section = session.sections[-value - 1];
-          return _QueueActHeader(name: section.name, count: section.count);
+          final section = sections[-value - 1];
+          return _QueueActHeader(
+            key: ValueKey('act-${section.name}'),
+            name: section.name,
+            count: section.count,
+          );
         }
-        final audio = playlist[value];
         return _PlaylistViewItem(
-          index: value,
-          audio: audio,
-          isNowPlaying: playbackService.nowPlaying?.path == audio.path,
-          hasNowPlaying: playbackService.nowPlaying != null,
-          currentIndex: playbackService.playlistIndex,
+          // 队列允许重复曲目，path 不能作为唯一 key；entry 实例由 _entriesFor
+          // 缓存复用，队列未变时稳定，变更时整批换新。
+          key: ObjectKey(entries[value]),
+          entry: entries[value],
+          highlightRevision: _highlightRevision,
         );
       },
     );
@@ -302,7 +367,8 @@ class _CurrentPlaylistViewState extends State<CurrentPlaylistView> {
         final audio = playlist[i];
         final isNowPlaying = playbackService.nowPlaying?.path == audio.path;
         return _ReorderItem(
-          key: ValueKey(audio.path),
+          // 队列允许重复曲目，path 不唯一；用队列内唯一的下标保证 key 不冲突。
+          key: ValueKey('${audio.path}#$i'),
           audio: audio,
           index: i,
           isNowPlaying: isNowPlaying,
@@ -330,12 +396,17 @@ class _CurrentPlaylistViewState extends State<CurrentPlaylistView> {
     playbackService.playlistNotifier.removeListener(_onPlaylistChanged);
     ConcertSession.instance.removeListener(_onNowPlayingChanged);
     scrollController.dispose();
+    _highlightRevision.dispose();
     super.dispose();
   }
 }
 
 class _QueueActHeader extends StatelessWidget {
-  const _QueueActHeader({required this.name, required this.count});
+  const _QueueActHeader({
+    super.key,
+    required this.name,
+    required this.count,
+  });
 
   final String name;
   final int count;
@@ -377,67 +448,106 @@ class _QueueActHeader extends StatelessWidget {
   }
 }
 
-class _PlaylistViewItem extends StatelessWidget {
-  const _PlaylistViewItem({
+/// 队列条目的静态派生数据：构建一次后随列表骨架复用，切歌不重新计算。
+class _PlaylistEntry {
+  const _PlaylistEntry({
     required this.index,
-    required this.audio,
-    required this.isNowPlaying,
-    required this.hasNowPlaying,
-    required this.currentIndex,
+    required this.path,
+    required this.title,
+    required this.subtitle,
+    required this.isDsd,
+    required this.isHiRes,
   });
 
-  final int index;
-  final Audio audio;
-  final bool isNowPlaying;
-  final bool hasNowPlaying;
-  final int currentIndex;
-
-  @override
-  Widget build(BuildContext context) {
-    final playbackService = PlayService.instance.playbackService;
-    final scheme = Theme.of(context).colorScheme;
-    final canActivate = canActivateQueueItem(
-      hasNowPlaying: hasNowPlaying,
-      currentIndex: currentIndex,
-      targetIndex: index,
-    );
-
-    return Material(
-      type: MaterialType.transparency,
-      shape: RoundedRectangleBorder(borderRadius: AppRadius.smCircular),
-      clipBehavior: Clip.hardEdge,
-      child: InkWell(
-        borderRadius: AppRadius.smCircular,
-        onTap: canActivate
-            ? () => playbackService.playIndexOfPlaylist(index)
-            : null,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8.0),
-          child: Row(
-            children: [
-              Expanded(child: _titles(scheme)),
-              const SizedBox(width: 8),
-              // 移除按钮
-              IconButton(
-                tooltip: '从队列移除',
-                icon: Icon(
-                  Symbols.remove_circle_outline,
-                  size: 20,
-                  color: scheme.onSecondaryContainer.withAlpha(153),
-                ),
-                visualDensity: VisualDensity.compact,
-                onPressed: () {
-                  playbackService.removeFromQueue(index);
-                },
-              ),
-            ],
-          ),
-        ),
-      ),
+  factory _PlaylistEntry.fromAudio({
+    required int index,
+    required Audio audio,
+  }) {
+    final isDsd = isDsdAudio(audio);
+    return _PlaylistEntry(
+      index: index,
+      path: audio.path,
+      title: audio.title,
+      subtitle: '${audio.artist} - ${audio.album}',
+      isDsd: isDsd,
+      // isHiResAudio 内部已判定 DSD（见 hi_res_badge.dart:11），无需再叠加 isDsd。
+      isHiRes: isHiResAudio(audio),
     );
   }
 
-  Widget _titles(ColorScheme scheme) {
+  final int index;
+  final String path;
+  final String title;
+  final String subtitle;
+  final bool isDsd;
+  final bool isHiRes;
+}
+
+class _PlaylistViewItem extends StatelessWidget {
+  const _PlaylistViewItem({
+    super.key,
+    required this.entry,
+    required this.highlightRevision,
+  });
+
+  final _PlaylistEntry entry;
+  final ValueListenable<int> highlightRevision;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<int>(
+      valueListenable: highlightRevision,
+      builder: (context, revision, _) {
+        // 从 service 实时读取，避免 _setPlaylist 通知早于 _playlistIndex 更新导致的陈旧值；
+        // 原始下标比较保证重复曲目只高亮真正正在播放的那一条。
+        final playback = PlayService.instance.playbackService;
+        final nowPlaying = playback.nowPlaying;
+        final currentIndex = playback.playlistIndex;
+        final isNowPlaying = currentIndex == entry.index && nowPlaying != null;
+        final canActivate = canActivateQueueItem(
+          hasNowPlaying: nowPlaying != null,
+          currentIndex: currentIndex,
+          targetIndex: entry.index,
+        );
+        final scheme = Theme.of(context).colorScheme;
+        return Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            borderRadius: AppRadius.smCircular,
+            onTap: canActivate
+                ? () => PlayService.instance.playbackService
+                    .playIndexOfPlaylist(entry.index)
+                : null,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8.0),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: _titles(scheme, isNowPlaying: isNowPlaying),
+                  ),
+                  const SizedBox(width: 8),
+                  // 移除按钮
+                  IconButton(
+                    tooltip: '从队列移除',
+                    icon: Icon(
+                      Symbols.remove_circle_outline,
+                      size: 20,
+                      color: scheme.onSecondaryContainer.withAlpha(153),
+                    ),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => PlayService.instance.playbackService
+                        .removeFromQueue(entry.index),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _titles(ColorScheme scheme, {required bool isNowPlaying}) {
     return DefaultTextStyle(
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
@@ -452,16 +562,14 @@ class _PlaylistViewItem extends StatelessWidget {
           LayoutBuilder(
             builder: (context, constraints) {
               final compact = constraints.maxWidth < _badgeCompactThreshold;
-              final isDsd = isDsdAudio(audio);
-              final isHiRes = isHiResAudio(audio);
               final Widget badgeGroup = Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (isDsd) ...[
+                  if (entry.isDsd) ...[
                     const SizedBox(width: 6),
                     const DsdBadge(),
                   ],
-                  if (isHiRes) ...[
+                  if (entry.isHiRes) ...[
                     const SizedBox(width: 6),
                     const HiResBadge(),
                   ],
@@ -471,7 +579,7 @@ class _PlaylistViewItem extends StatelessWidget {
                 children: [
                   Flexible(
                     child: Text(
-                      audio.title,
+                      entry.title,
                       style: TextStyle(
                         fontWeight: isNowPlaying
                             ? AppType.weightSemibold
@@ -479,7 +587,7 @@ class _PlaylistViewItem extends StatelessWidget {
                       ),
                     ),
                   ),
-                  if (isDsd || isHiRes)
+                  if (entry.isDsd || entry.isHiRes)
                     compact
                         ? ListenableBuilder(
                             listenable: AppSettings.badgeSizeNotifier,
@@ -501,7 +609,7 @@ class _PlaylistViewItem extends StatelessWidget {
           ),
           const SizedBox(height: 2),
           Text(
-            '${audio.artist} - ${audio.album}',
+            entry.subtitle,
             style: TextStyle(
               fontSize: AppType.caption,
               color: isNowPlaying

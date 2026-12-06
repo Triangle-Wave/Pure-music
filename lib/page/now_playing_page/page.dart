@@ -2422,6 +2422,13 @@ class _NowPlayingSliderState extends State<_NowPlayingSlider>
   Ticker? _progressTicker;
   Duration _lastProgressTickElapsed = Duration.zero;
   int _lastPositionMs = -1;
+  // 非波浪模式下按「滑块位移像素」节流 livePosition 写入：
+  // 轨道宽数百像素、曲目数分钟时每帧位移约 0.07px，低于 0.5px 不写 notifier，
+  // 视觉上完全不可见；波浪模式必须逐帧写入以驱动 wavyController。
+  // _smoothPosition 每帧独立累加时间，不依赖 notifier，避免节流期间丢失时间。
+  double _smoothPosition = 0.0;
+  double? _lastWrittenPosition;
+  double _progressBarWidth = 0.0;
   bool _tickerModeEnabled = true;
   bool _isPlaying = false;
   double _trackLength = 1.0;
@@ -2533,8 +2540,27 @@ class _NowPlayingSliderState extends State<_NowPlayingSlider>
     _lastProgressTickElapsed = elapsed;
     if (delta <= Duration.zero) return;
     final length = _trackLength;
-    final next = livePosition.value + delta.inMicroseconds / 1000000.0;
-    _syncLivePosition(length > 0 ? next.clamp(0.0, length).toDouble() : next);
+    final next = _smoothPosition + delta.inMicroseconds / 1000000.0;
+    final bounded = length > 0 ? next.clamp(0.0, length).toDouble() : next;
+    _smoothPosition = bounded;
+    // 波浪模式的 wavyController 在同 tick 逐帧推进，必须每帧写入。
+    if (_wavyActive) {
+      _syncLivePosition(bounded);
+      return;
+    }
+    // 非波浪模式：按轨道宽换算 0.5px 位移阈值节流，只有跨过阈值才通知重绘。
+    final last = _lastWrittenPosition;
+    if (last == null) {
+      _syncLivePosition(bounded);
+      return;
+    }
+    final threshold = _progressStepSeconds;
+    if ((bounded - last).abs() < threshold &&
+        bounded > 0.0 &&
+        bounded < length) {
+      return;
+    }
+    _syncLivePosition(bounded);
   }
 
   void _advanceWavyBar(Duration elapsed) {
@@ -2551,11 +2577,24 @@ class _NowPlayingSliderState extends State<_NowPlayingSlider>
     final nowMs = (position * 1000).round();
     if (!force && nowMs == _lastPositionMs) return;
     _lastPositionMs = nowMs;
+    // 每次实际写入都重置节流基准并校准累加器，确保 seek/拖动/切歌/暂停后首帧按新值起算。
+    _lastWrittenPosition = position;
+    _smoothPosition = position;
     livePosition.value = position;
     final seconds = position.floor();
     if (livePositionSeconds.value != seconds) {
       livePositionSeconds.value = seconds;
     }
+  }
+
+  /// 0.5px 轨道位移对应的秒数；宽度未就绪（首帧 build 前）时按约 450px
+  /// 轨道保守估算，保证极端短曲目也不会出现可见步进。
+  double get _progressStepSeconds {
+    final length = _trackLength;
+    if (length <= 0) return 0.0;
+    final width = _progressBarWidth;
+    if (width <= 0) return length / 900.0;
+    return (0.5 / width) * length;
   }
 
   @override
@@ -2786,6 +2825,13 @@ class _NowPlayingSliderState extends State<_NowPlayingSlider>
     Color barGlow,
     bool useWavyBar,
   ) {
+    // 记录轨道宽度供 livePosition 像素阈值节流换算。宽度变化时以当前连续
+    // 进度校准节流基准，避免阈值切换瞬间多写或少写一帧；_smoothPosition 本身
+    // 即为真实连续位置，保持不动。仅更新普通字段，不触发 setState / 重建。
+    if (width != _progressBarWidth) {
+      _progressBarWidth = width;
+      _lastWrittenPosition = _smoothPosition;
+    }
     return MouseRegion(
       onEnter: (_) => isHovering.value = true,
       onExit: (_) => isHovering.value = false,

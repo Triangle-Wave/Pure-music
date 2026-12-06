@@ -566,13 +566,23 @@ class _DirectionalTabViewState extends State<DirectionalTabView>
             // 始终保留同一层包装，避免合拢动画结束后移除组件导致 tab
             // 子树被销毁重建（例如图表入场动画重新播放）。
             final offset = reduceMotion ? 0.0 : channel.offset.value;
-            final result = Opacity(
-              opacity: opacity,
-              child: Transform.translate(
+            // 终态短路：动画停稳后直接返回子树，避免常驻的 0 位移 Transform
+            // 合成层与中间 Opacity 节点；包装层的存在本身由外层 Offstage/
+            // TickerMode 等保持，不依赖这里的 Transform/Opacity 实例。
+            // 用容差而非精确比较：SpringSimulation 收尾常残留 ~1e-9 量级尾值，
+            // 精确比较会让优化失效；1e-6 逻辑像素不可见，动画过程中不会提前跳过
+            // 任何可见的非恒等变换。
+            const terminalEpsilon = 1e-6;
+            Widget result = child!;
+            if (offset.abs() > terminalEpsilon) {
+              result = Transform.translate(
                 offset: Offset(offset, 0),
-                child: child!,
-              ),
-            );
+                child: result,
+              );
+            }
+            if (opacity < 1.0 - terminalEpsilon) {
+              result = Opacity(opacity: opacity, child: result);
+            }
             return Offstage(
               offstage: !isVisible,
               child: TickerMode(
