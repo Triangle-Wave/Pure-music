@@ -301,12 +301,18 @@ class WindowRenderGate with WidgetsBindingObserver {
   void _sync({bool forceFrame = false}) {
     final enabled = shouldRender;
     if (enabled) {
+      final wasPaused = !_schedulerFramesEnabled;
       _pauseScheduled = false;
       _schedulerFramesEnabled = true;
       if (!framesEnabled.value) {
         framesEnabled.value = true;
       }
-      _applyFrames(true, force: forceFrame);
+      if (_applyFramesEnabled != null) {
+        // 注入回调只关心开关：没真正暂停过就不再重复通知 true。
+        if (wasPaused) _applyFrames(true);
+      } else {
+        _applyFrames(true, force: forceFrame);
+      }
       WindowFrameProbe.gate(
         'enable',
         framesEnabled: framesEnabled.value,
@@ -329,6 +335,9 @@ class WindowRenderGate with WidgetsBindingObserver {
       minimized: _windowMinimized,
       hasScheduledFrame: WidgetsBinding.instance.hasScheduledFrame,
     );
+    // 仅最小化时界面还留着，只停 TickerMode，不动调度器；
+    // 只有真正藏进托盘才在当前帧画完后暂停调度。
+    if (!_trayHidden) return;
     // 这一帧画完再停调度。声音在原生播放线程，不靠这些帧。
     if (_schedulerFramesEnabled == false || _pauseScheduled) return;
     _pauseScheduled = true;
