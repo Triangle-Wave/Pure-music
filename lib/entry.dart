@@ -34,21 +34,21 @@ import 'package:pure_music/play_service/play_service.dart';
 import 'package:pure_music/play_service/taskbar_thumbnail_service.dart';
 import 'package:pure_music/component/app_scroll_behavior.dart';
 import 'package:pure_music/core/app_fonts.dart';
-import 'package:pure_music/core/cache.dart';
 import 'package:pure_music/core/immersive.dart';
-import 'package:pure_music/core/memory_monitor.dart';
 import 'package:pure_music/core/mouse_back_exit.dart';
-import 'package:pure_music/core/matcher.dart';
 import 'package:pure_music/core/preference.dart';
 import 'package:pure_music/core/route_visibility.dart';
 import 'package:pure_music/core/settings.dart';
+import 'package:pure_music/core/perf_probe.dart';
 import 'package:pure_music/core/design_tokens.dart';
 import 'package:pure_music/core/theme.dart';
 import 'package:pure_music/core/update_checker.dart';
 import 'package:pure_music/core/update_download_monitor.dart';
 import 'package:pure_music/core/update_installer.dart';
 import 'package:pure_music/core/utils.dart';
+import 'package:pure_music/core/window_frame_probe.dart';
 import 'package:pure_music/core/window_render_gate.dart';
+import 'package:pure_music/core/memory_monitor.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:go_router/go_router.dart';
@@ -300,13 +300,20 @@ class _EntryState extends State<Entry>
   @override
   void initState() {
     super.initState();
+    if (PerfProbe.enabled) {
+      PerfProbe.startFrameCapture('session');
+      PerfProbe.event('session_start', {
+        'layersOff': PerfLayers.disabled.toList(),
+        'pid': pid,
+      });
+    }
     windowManager.addListener(this);
     WidgetsBinding.instance.addObserver(this);
     AppSettings.backgroundNotifier.addListener(_applyWindowTransparent);
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _attachRouteLog();
-      // 后台回声日志每 5 秒快照会触发显卡驱动 GPU 读回并泄漏
+      // 后台回声日志每 5 秒快照会触发 NVIDIA 驱动 GPU 读回并泄漏
       // Timer/Semaphore 句柄；默认不启动，排查时用 CP_ECHO_RECORD=1
       // 或设置页手动开启。
       if (Platform.environment['CP_ECHO_RECORD'] == '1') {
@@ -324,6 +331,11 @@ class _EntryState extends State<Entry>
 
   @override
   void dispose() {
+    if (PerfProbe.enabled) {
+      PerfProbe.stopFrameCapture();
+      PerfProbe.writeReportIfRequested(full: true);
+      unawaited(PerfProbe.flush());
+    }
     _resizeIdleTimer?.cancel();
     _geometrySaveTimer?.cancel();
     _windowResizing.dispose();
@@ -352,17 +364,10 @@ class _EntryState extends State<Entry>
   }
 
   void _applyWindowTransparent() {
-    final settings = AppSettings.instance;
-    if (settings.appWindowTransparent) {
-      windowManager.setBackgroundColor(Colors.transparent);
-      return;
-    }
-    windowManager.setBackgroundColor(Color(_windowBackgroundArgb(settings)));
-  }
-
-  int _windowBackgroundArgb(AppSettings settings) {
-    if (settings.appBackgroundImagePath != null) return 0xFF000000;
-    return ThemeProvider.instance.currScheme.surfaceContainerLow.toARGB32();
+    // 窗口背景始终保持透明，由 Flutter 侧铺实际底色。
+    // 给窗口设不透明背景色会经 DWM accent 把不可见的调整边框也刷上颜色，
+    // 从透明切回不透明后四周会出现黑边。
+    windowManager.setBackgroundColor(Colors.transparent);
   }
 
   @override
@@ -378,6 +383,7 @@ class _EntryState extends State<Entry>
   @override
   void onWindowMinimize() {
     _minimizeEpoch++;
+    WindowFrameProbe.event('minimize');
     WindowRenderGate.instance.setWindowMinimized(true);
     MemoryMonitorService.instance.trimWindowMinimized();
     PlayService.existingPlaybackService?.startSmtcKeepAlive();
@@ -387,17 +393,41 @@ class _EntryState extends State<Entry>
   void onWindowRestore() {
     final epoch = _minimizeEpoch;
     // 等这次系统回调返回后再生效。回调里立刻画，会和还没恢复的窗口表面死锁。
+    final began = DateTime.now();
     Timer.run(() {
+      // 期间窗口又最小化过：这次恢复已经过期，不能再把门闩改回可见。
       if (!windowRestoreStillCurrent(
         scheduledEpoch: epoch,
         currentEpoch: _minimizeEpoch,
       )) {
         return;
       }
+      WindowFrameProbe.event('restore(entry)');
       WindowRenderGate.instance.setWindowMinimized(false);
-      MemoryMonitorService.instance.stopHiddenTrim();
+      WindowRenderGate.instance.setWindowFocused(true);
+      // 统一预热：恢复图片缓存额度、排一帧、最多等 200ms，避免还原后第一帧重解码。
+      unawaited(_warmRestoreForeground(began));
       PlayService.existingPlaybackService?.stopSmtcKeepAlive();
     });
+  }
+
+  /// 记录「窗口恢复 → 第一帧画完」的耗时，以及当时距上一次工作集换出多久。
+  /// 恢复慢时用这两项判断是冷页还是首帧重建。
+  Future<void> _warmRestoreForeground(DateTime began) async {
+    final gate = WindowRenderGate.instance;
+    log.window.info(
+      'legacy',
+      '[restore] begin source=minimize '
+          'rss=${ProcessInfo.currentRss ~/ (1024 * 1024)}MB '
+          'frames=${gate.framesEnabled.value} idle=${gate.backgroundIdle.value} '
+          'sinceTrim=${MemoryMonitorService.instance.msSinceWorkingSetTrim}ms',
+    );
+    await MemoryMonitorService.instance.restoreForeground();
+    log.window.info(
+      'legacy',
+      '[restore] warm source=minimize '
+          '+${DateTime.now().difference(began).inMilliseconds}ms',
+    );
   }
 
   @override
@@ -442,6 +472,12 @@ class _EntryState extends State<Entry>
   @override
   void onWindowFocus() {
     ThemeProvider.instance.refreshConfiguredSeedIfNeeded();
+    WindowRenderGate.instance.setWindowFocused(true);
+  }
+
+  @override
+  void onWindowBlur() {
+    WindowRenderGate.instance.setWindowFocused(false);
   }
 
   void _onPointerDown(PointerDownEvent event) {
@@ -556,15 +592,8 @@ class _EntryState extends State<Entry>
   }
 
   void _onLowMemory() {
-    CoverImageCache.instance.clear();
-    AudioLibrary.instance.evictAllCoversExcept(
-      PlayService.existingPlaybackService?.nowPlaying?.path,
-      includeCollectionCovers: true,
-    );
-    PaintingBinding.instance.imageCache.clear();
-    PaintingBinding.instance.imageCache.clearLiveImages();
-    clearLyricCaches();
-    log.app.warn('legacy', '[mem] low memory - cleared all caches');
+    // 只丢久未访问的封面字节，不清曲库、歌词和图片缓存。
+    AudioLibrary.instance.evictStaleCoverBytes();
   }
 
   ThemeData fromSchemeAndFontFamily({
@@ -754,7 +783,9 @@ class _EntryState extends State<Entry>
             scaffoldMessengerKey: scaffoldMessengerKey,
             debugShowCheckedModeBanner: false,
             scrollBehavior: const AppScrollBehavior(),
-            builder: (context, child) => _windowTickerGate(child),
+            builder: (context, child) => PerfOverlay(
+              child: _windowTickerGate(child),
+            ),
             theme: fromSchemeAndFontFamily(
               fontFamily: theme.fontFamily,
               colorScheme: theme.lightScheme,
@@ -777,27 +808,39 @@ class _EntryState extends State<Entry>
 
   Widget _windowTickerGate(Widget? child) {
     return ValueListenableBuilder<bool>(
-      valueListenable: _windowResizing,
+      valueListenable: WindowRenderGate.instance.trayHidden,
       child: child,
-      builder: (context, resizing, child) => ValueListenableBuilder<bool>(
-        valueListenable: WindowRenderGate.instance.framesEnabled,
-        child: child,
-        builder: (context, windowFramesEnabled, child) =>
-            ValueListenableBuilder<bool>(
-          valueListenable: WindowRenderGate.instance.backgroundIdle,
+      builder: (context, trayHidden, child) {
+        // 托盘隐藏时整棵界面卸掉，回前台再重建；播放和托盘都在原生侧。
+        if (trayHidden) return const SizedBox.shrink();
+        return ValueListenableBuilder<bool>(
+          valueListenable: _windowResizing,
           child: child,
-          builder: (context, backgroundIdle, child) => TickerMode(
-            // 被挡住 30 秒后歌词逐字、封面旋转、进度这些 ticker 一起停，
-            // 回前台由 backgroundIdle 复位重新拉起，避免看不见时整页满帧重画。
-            enabled: windowTickersEnabled(
-              resizing: resizing,
-              framesEnabled: windowFramesEnabled,
-              backgroundIdle: backgroundIdle,
-            ),
-            child: child ?? const SizedBox.shrink(),
+          builder: (context, resizing, child) => ValueListenableBuilder<bool>(
+            valueListenable: WindowRenderGate.instance.framesEnabled,
+            child: child,
+            builder: (context, windowFramesEnabled, child) {
+              return ValueListenableBuilder<bool>(
+                valueListenable: WindowRenderGate.instance.backgroundIdle,
+                child: child,
+                builder: (context, backgroundIdle, child) {
+                  // 被挡住 30 秒后不只是卸背景：歌词逐字、封面旋转、
+                  // 进度条这些 ticker 一起停，回前台由 backgroundIdle
+                  // 复位重新拉起，避免看不见时还按 60fps 整页重画。
+                  return TickerMode(
+                    enabled: windowTickersEnabled(
+                      resizing: resizing,
+                      framesEnabled: windowFramesEnabled,
+                      backgroundIdle: backgroundIdle,
+                    ),
+                    child: child ?? const SizedBox.shrink(),
+                  );
+                },
+              );
+            },
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -806,7 +849,7 @@ class _EntryState extends State<Entry>
     initialLocation: widget.welcome
         ? app_paths.WELCOMING_PAGE
         : app_paths.UPDATING_DIALOG,
-    observers: [routeVisibilityObserver],
+    observers: [routeVisibilityObserver, AppPopupRouteObserver()],
     routes: [
       StatefulShellRoute(
         builder: (context, state, navigationShell) =>

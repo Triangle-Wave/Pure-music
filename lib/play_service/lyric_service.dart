@@ -16,6 +16,7 @@ import 'package:pure_music/lyric/lyric_source.dart';
 import 'package:pure_music/lyric/lyric_stripper.dart';
 import 'package:pure_music/lyric/lyric_loader.dart';
 import 'package:pure_music/core/matcher.dart';
+import 'package:pure_music/core/perf_probe.dart';
 import 'package:pure_music/core/settings.dart';
 import 'package:pure_music/core/utils.dart';
 import 'package:pure_music/native/bass/bass_player.dart';
@@ -1059,18 +1060,26 @@ class LyricService extends ChangeNotifier {
   }
 
   void _setCurrLyric(Lyric lyric) {
+    final watch = Stopwatch()..start();
+    final stageWatch = Stopwatch()..start();
     // 先还原歌词中被 * 屏蔽的脏话词，避免星号/连字符干扰元数据检测
-    if (_profanityProcessedLyrics[lyric] != true) {
+    final profanityCached = _profanityProcessedLyrics[lyric] == true;
+    if (!profanityCached) {
       applyProfanityUncensor(lyric);
       _profanityProcessedLyrics[lyric] = true;
     }
+    final profanityMicros = stageWatch.elapsedMicroseconds;
+    stageWatch
+      ..reset()
+      ..start();
     final keepMetadata = AppSettings.instance.keepLyricMetadata;
     final nowPlaying = _getNowPlaying();
     final artists = nowPlaying == null
         ? const <String>[]
-        : <String>{...nowPlaying.splitedArtists, nowPlaying.artist}
-              .where((artist) => artist.trim().isNotEmpty)
-              .toList(growable: false);
+        : <String>{
+            ...nowPlaying.splitedArtists,
+            nowPlaying.artist,
+          }.where((artist) => artist.trim().isNotEmpty).toList(growable: false);
     final metadataSignature = Object.hashAll([
       _activeLyricPath,
       _activeLyricSourceType,
@@ -1078,7 +1087,9 @@ class LyricService extends ChangeNotifier {
       nowPlaying?.title,
       ...artists,
     ]);
-    if (_metadataSignatureByLyric[lyric] != metadataSignature) {
+    final metadataCached =
+        _metadataSignatureByLyric[lyric] == metadataSignature;
+    if (!metadataCached) {
       if (lyric is Ttml && _activeLyricSourceType == LyricSourceType.amll) {
         blankAmllTtmlCreatorLines(lyric.lines);
       } else {
@@ -1094,6 +1105,10 @@ class LyricService extends ChangeNotifier {
       }
       _metadataSignatureByLyric[lyric] = metadataSignature;
     }
+    final metadataMicros = stageWatch.elapsedMicroseconds;
+    stageWatch
+      ..reset()
+      ..start();
 
     if (AppSettings.instance.autoRomanizeLyric) {
       applyAutoRomanization(lyric);
@@ -1109,36 +1124,66 @@ class LyricService extends ChangeNotifier {
       _lineRenderStartMs,
       _lineEndMs,
     );
+    final timelineMicros = stageWatch.elapsedMicroseconds;
+    stageWatch
+      ..reset()
+      ..start();
     playService.desktopLyricService.sendFullLyricMessage(lyric);
+    final desktopMicros = stageWatch.elapsedMicroseconds;
+    stageWatch
+      ..reset()
+      ..start();
     _lastEmittedLineIndex = -1;
     _lastEmittedLineIndexForHint = -1;
     _lastEmittedActiveIndices = const [];
     _lastEmittedBackgroundActiveIndices = const [];
     _lastEmittedLayoutIndices = const [];
     _syncLineAdvanceTimer();
+    final timerMicros = stageWatch.elapsedMicroseconds;
+    watch.stop();
+    final path = _activeLyricPath;
+    PerfProbe.event('lyric.install', {
+      'audioId': path?.hashCode.toUnsigned(32).toRadixString(16),
+      'requestToken': _lyricRequestToken,
+      'type': lyric.runtimeType.toString(),
+      'lines': lyric.lines.length,
+      'wordByWord': lyric.isWordByWord,
+      'profanityCached': profanityCached,
+      'metadataCached': metadataCached,
+      'profanityMs': profanityMicros / 1000,
+      'metadataMs': metadataMicros / 1000,
+      'timelineMs': timelineMicros / 1000,
+      'desktopMs': desktopMicros / 1000,
+      'timerMs': timerMicros / 1000,
+      'elapsedMs': watch.elapsedMicroseconds / 1000,
+    });
   }
 
   int _beginLyricRequest(String path) {
     LyricRequestScheduler.instance.beginInteractive();
     currLyricFuture.ignore();
+    // 同一首歌重新取词时保留当前歌词，避免刷新/换源失败后闪空。
+    final keepCurrent = path == _activeLyricPath && _currLyric != null;
     _activeLyricPath = path;
     _lyricRequestToken += 1;
-    _currLyric = null;
-    _ttmlTimeline = null;
-    _ttmlGeneration++;
-    playService.desktopLyricService.sendFullLyricMessage(Lyric.empty);
-    _syncLineAdvanceTimer();
-    _lineRenderStartMs = const [];
-    _lineSwitchStartMs = const [];
-    _lineEndMs = const [];
-    _lastEmittedLineIndex = -1;
-    _lastDesktopLyricLineIndex = -1;
-    _desktopGapShown = false;
-    _desktopPreludeShown = false;
-    _nextLyricLine = 0;
-    _lastEmittedActiveIndices = const [];
-    _lastEmittedBackgroundActiveIndices = const [];
-    _lastEmittedLayoutIndices = const [];
+    if (!keepCurrent) {
+      _currLyric = null;
+      _ttmlTimeline = null;
+      _ttmlGeneration++;
+      playService.desktopLyricService.sendFullLyricMessage(Lyric.empty);
+      _syncLineAdvanceTimer();
+      _lineRenderStartMs = const [];
+      _lineSwitchStartMs = const [];
+      _lineEndMs = const [];
+      _lastEmittedLineIndex = -1;
+      _lastDesktopLyricLineIndex = -1;
+      _desktopGapShown = false;
+      _desktopPreludeShown = false;
+      _nextLyricLine = 0;
+      _lastEmittedActiveIndices = const [];
+      _lastEmittedBackgroundActiveIndices = const [];
+      _lastEmittedLayoutIndices = const [];
+    }
     return _lyricRequestToken;
   }
 
@@ -1228,21 +1273,40 @@ class LyricService extends ChangeNotifier {
     };
   }
 
+  static ResultSource _resultSourceFromLyricSourceType(
+    LyricSourceType source,
+  ) {
+    return switch (source) {
+      LyricSourceType.qq => ResultSource.qq,
+      LyricSourceType.kugou => ResultSource.kugou,
+      LyricSourceType.ne => ResultSource.ne,
+      LyricSourceType.amll => ResultSource.amll,
+      LyricSourceType.local => ResultSource.qq,
+    };
+  }
+
+  static List<ResultSource> _autoOnlineResultSources() => [
+    for (final source in AppSettings.instance.autoOnlineLyricSourcesInOrder)
+      _resultSourceFromLyricSourceType(source),
+  ];
+
   Future<({Lyric lyric, ResultSource source, SongSearchResult? result})?>
-  _loadOnlineLyricWithFallback(Audio audio, ResultSource preferredSource) =>
-      getLyricWithSourceFallback(audio, preferredSource);
+  _loadOnlineLyricWithFallback(Audio audio, List<ResultSource> sources) =>
+      getLyricWithSourceFallback(audio, sources);
 
   /// 启动带源切换的在线搜索：命中非首选源时固化该单曲来源，
   /// 避免下次播放重复等待首选源超时。返回歌词加载 future。
   Future<Lyric?> _startOnlineLyricWithFallback({
     required Audio audio,
-    required ResultSource preferredSource,
+    required List<ResultSource> sources,
     required int requestToken,
     required String audioPath,
     bool persistFallbackSource = true,
   }) {
+    if (sources.isEmpty) return Future<Lyric?>.value();
+    final preferredSource = sources.first;
     final fallbackFuture = LyricRequestScheduler.instance.runInteractive(
-      (_) => _loadOnlineLyricWithFallback(audio, preferredSource),
+      (_) => _loadOnlineLyricWithFallback(audio, sources),
     );
     final lyricFuture = fallbackFuture.then((result) => result?.lyric);
     fallbackFuture.then((result) {
@@ -1299,12 +1363,7 @@ class LyricService extends ChangeNotifier {
     _onlineLyricsDisabled = _candidateRecord?.disabled ?? false;
     _candidateRefreshAttempted.remove(lyricCandidateCacheKey(nowPlaying));
     final lyricSource = lyricSources[audioPath];
-    final usesLocalLyric =
-        lyricSource?.source == LyricSourceType.local ||
-        (lyricSource == null && AppSettings.instance.localLyricFirst);
-    final localCacheKey = usesLocalLyric
-        ? _localLyricCacheKey(audioPath)
-        : null;
+    final localCacheKey = _localLyricCacheKey(audioPath);
     final future = _lyricFutureForUpdate(
       nowPlaying,
       audioPath,
@@ -1383,8 +1442,15 @@ class LyricService extends ChangeNotifier {
 
     final hasExplicitLocal = lyricSource?.source == LyricSourceType.local;
     final savedSource = lyricSource;
+    final settings = AppSettings.instance;
+    final savedSourceUnavailable =
+        savedSource != null &&
+        savedSource.source != LyricSourceType.local &&
+        !settings.isOnlineLyricSourceAvailable(savedSource.source);
+    final effectiveSource = savedSourceUnavailable ? null : savedSource;
     final hasExplicitOnline =
-        savedSource != null && savedSource.source != LyricSourceType.local;
+        effectiveSource != null &&
+        effectiveSource.source != LyricSourceType.local;
     if ((record?.disabled ?? false) && !hasExplicitLocal) {
       _activeLyricSourceType = LyricSourceType.local;
       _activeLocalIsExternal = null;
@@ -1392,68 +1458,19 @@ class LyricService extends ChangeNotifier {
       return null;
     }
 
-    final selectedCandidate = record?.selectedCandidate;
-    final selectedOnlineCandidate =
-        !(record?.disabled ?? false) &&
-            selectedCandidate != null &&
-            selectedCandidate.source != 'local'
-        ? selectedCandidate
-        : null;
-    final localFirst = AppSettings.instance.localLyricFirst;
-    final preferLocal =
-        hasExplicitLocal ||
-        (!hasExplicitOnline && selectedOnlineCandidate == null && localFirst);
-    if (preferLocal) {
+    if (hasExplicitLocal) {
       _reportLyricUpdate(mode: 'local', source: 'local');
-      final local = await _loadLocalLyric(
-        audioPath,
-        notifyFailure: hasExplicitLocal,
-      );
-      if (requestToken != _lyricRequestToken || _activeLyricPath != audioPath) {
-        return null;
-      }
-      if (local != null) return local;
-      if (hasExplicitLocal) return null;
-      _onlineFallbackForWrite = true;
+      return _loadLocalLyric(audioPath, notifyFailure: true);
     }
 
-    if (hasExplicitOnline && savedSource != null) {
-      final matched = record?.candidates
-          .where((candidate) => _candidateMatchesSource(candidate, savedSource))
-          .firstOrNull;
-      if (matched != null) {
-        final lyric = await loadLyricFromCandidate(
-          matched,
-          nowPlaying,
-          peers: record?.candidates ?? const <LyricCandidate>[],
-        );
-        if (requestToken != _lyricRequestToken ||
-            _activeLyricPath != audioPath) {
-          return null;
-        }
-        if (lyric != null) {
-          _activeLyricSourceType = _lyricSourceTypeFromCandidate(matched);
-          _reportLyricUpdate(mode: 'candidate', source: matched.id);
-          return lyric;
-        }
-      }
-      _activeLyricSourceType = savedSource.source;
-      _reportLyricUpdate(mode: 'saved', source: savedSource.source.name);
-      final lyric = await getOnlineLyric(
-        qqSongId: savedSource.qqSongId,
-        kugouSongHash: savedSource.kugouSongHash,
-        neSongId: savedSource.neSongId,
-        amllTtmlFile: savedSource.amllTtmlFile,
-        title: nowPlaying.title,
-        album: nowPlaying.album,
-        artist: nowPlaying.artist,
-        durationSec: nowPlaying.duration,
-      );
-      if (requestToken != _lyricRequestToken || _activeLyricPath != audioPath) {
-        return null;
-      }
-      if (lyric != null) return lyric;
-    } else {
+    if (!hasExplicitOnline) {
+      final selectedCandidate = record?.selectedCandidate;
+      final selectedOnlineCandidate =
+          !(record?.disabled ?? false) &&
+              selectedCandidate != null &&
+              selectedCandidate.source != 'local'
+          ? selectedCandidate
+          : null;
       final candidate = selectedOnlineCandidate ?? record?.activeCandidate;
       if (candidate != null && !(record?.disabled ?? false)) {
         final lyric = await loadLyricFromCandidate(
@@ -1476,26 +1493,50 @@ class LyricService extends ChangeNotifier {
           fields: {'candidate': candidate.id},
         );
       }
+      return _loadLyricByMatchMode(nowPlaying, audioPath, requestToken);
     }
 
-    if (hasExplicitLocal) return null;
-    final preferredSource = AppSettings.instance.preferredOnlineSource;
-    final rs = switch (preferredSource) {
-      LyricSourceType.qq => ResultSource.qq,
-      LyricSourceType.kugou => ResultSource.kugou,
-      LyricSourceType.ne => ResultSource.ne,
-      LyricSourceType.amll => ResultSource.amll,
-      LyricSourceType.local => ResultSource.qq,
-    };
-    _activeLyricSourceType = _lyricSourceTypeFromResultSource(rs);
-    _reportLyricUpdate(mode: 'online', source: rs.name);
-    return _startOnlineLyricWithFallback(
-      audio: nowPlaying,
-      preferredSource: rs,
-      requestToken: requestToken,
-      audioPath: audioPath,
-      persistFallbackSource: !(lyricSource == null && localFirst),
-    );
+    if (effectiveSource != null) {
+      final matched = record?.candidates
+          .where(
+            (candidate) => _candidateMatchesSource(candidate, effectiveSource),
+          )
+          .firstOrNull;
+      if (matched != null) {
+        final lyric = await loadLyricFromCandidate(
+          matched,
+          nowPlaying,
+          peers: record?.candidates ?? const <LyricCandidate>[],
+        );
+        if (requestToken != _lyricRequestToken ||
+            _activeLyricPath != audioPath) {
+          return null;
+        }
+        if (lyric != null) {
+          _activeLyricSourceType = _lyricSourceTypeFromCandidate(matched);
+          _reportLyricUpdate(mode: 'candidate', source: matched.id);
+          return lyric;
+        }
+      }
+      _activeLyricSourceType = effectiveSource.source;
+      _reportLyricUpdate(mode: 'saved', source: effectiveSource.source.name);
+      final lyric = await getOnlineLyric(
+        qqSongId: effectiveSource.qqSongId,
+        kugouSongHash: effectiveSource.kugouSongHash,
+        neSongId: effectiveSource.neSongId,
+        amllTtmlFile: effectiveSource.amllTtmlFile,
+        title: nowPlaying.title,
+        album: nowPlaying.album,
+        artist: nowPlaying.artist,
+        durationSec: nowPlaying.duration,
+      );
+      if (requestToken != _lyricRequestToken || _activeLyricPath != audioPath) {
+        return null;
+      }
+      if (lyric != null) return lyric;
+    }
+
+    return null;
   }
 
   LyricSourceType _lyricSourceTypeFromCandidate(LyricCandidate candidate) {
@@ -1770,6 +1811,46 @@ class LyricService extends ChangeNotifier {
     });
   }
 
+  /// 按全局匹配方式决定本地 / 在线的尝试顺序。
+  /// 本地优先时在线回退不写单曲覆盖；在线优先时本地回退是兜底，也不写。
+  Future<Lyric?> _loadLyricByMatchMode(
+    Audio nowPlaying,
+    String audioPath,
+    int requestToken,
+  ) async {
+    final mode = AppSettings.instance.lyricMatchMode;
+    final steps = lyricLookupSteps(mode);
+    for (final step in steps) {
+      if (requestToken != _lyricRequestToken || _activeLyricPath != audioPath) {
+        return null;
+      }
+      if (step == LyricLookupStep.local) {
+        _activeLyricSourceType = LyricSourceType.local;
+        _reportLyricUpdate(mode: 'local', source: 'local');
+        final local = await _loadLocalLyric(
+          audioPath,
+          notifyFailure: steps.length == 1,
+        );
+        if (local != null) return local;
+        _onlineFallbackForWrite = true;
+        continue;
+      }
+      final sources = _autoOnlineResultSources();
+      if (sources.isEmpty) continue;
+      _activeLyricSourceType = _lyricSourceTypeFromResultSource(sources.first);
+      _reportLyricUpdate(mode: 'online', source: sources.first.name);
+      final online = await _startOnlineLyricWithFallback(
+        audio: nowPlaying,
+        sources: sources,
+        requestToken: requestToken,
+        audioPath: audioPath,
+        persistFallbackSource: mode != LyricMatchMode.localFirst,
+      );
+      if (online != null) return online;
+    }
+    return null;
+  }
+
   void _applyLoadedLyric(
     Lyric? value, {
     required int requestToken,
@@ -1794,8 +1875,6 @@ class LyricService extends ChangeNotifier {
         _scheduleLyricWritePrompt(audioPath);
         unawaited(_autoSaveExternalLyric(audioPath, value));
       }
-    } else {
-      _currLyric = null;
     }
     final usedLocalOnly =
         _activeLocalIsExternal != null && !_onlineFallbackForWrite;
@@ -1966,9 +2045,12 @@ class LyricService extends ChangeNotifier {
     // 缓存与来源登记沿用虚拟轨 key，读取内嵌歌词用真实源文件路径。
     final readPath = audio.filePath;
     final lyricSource = lyricSources[path];
+    final settings = AppSettings.instance;
     final usesLocalLyric =
         lyricSource?.source == LyricSourceType.local ||
-        (lyricSource == null && AppSettings.instance.localLyricFirst);
+        ((lyricSource == null ||
+                !settings.isOnlineLyricSourceAvailable(lyricSource.source)) &&
+            settings.lyricMatchMode != LyricMatchMode.onlineOnly);
     if (!usesLocalLyric) return;
     final cacheKey = _localLyricCacheKey(path);
     // 如果已缓存，跳过
@@ -2270,8 +2352,6 @@ class LyricService extends ChangeNotifier {
         );
         if (!applied) return;
         _scheduleLyricWritePrompt(audioPath);
-      } else {
-        _currLyric = null;
       }
       findCurrLyricLineAt(playService.playbackService.position);
       _notifyLyricChangeListeners();
@@ -2334,7 +2414,11 @@ class LyricService extends ChangeNotifier {
     int requestToken,
   ) {
     final savedSource = lyricSources[audioPath];
-    if (savedSource != null && savedSource.source != LyricSourceType.local) {
+    if (savedSource != null &&
+        savedSource.source != LyricSourceType.local &&
+        AppSettings.instance.isOnlineLyricSourceAvailable(
+          savedSource.source,
+        )) {
       _activeLyricSourceType = savedSource.source;
       log.lyric.info(
         'lyric.update',
@@ -2354,22 +2438,17 @@ class LyricService extends ChangeNotifier {
         ),
       );
     }
-    final rs = switch (AppSettings.instance.preferredOnlineSource) {
-      LyricSourceType.qq => ResultSource.qq,
-      LyricSourceType.kugou => ResultSource.kugou,
-      LyricSourceType.ne => ResultSource.ne,
-      LyricSourceType.amll => ResultSource.amll,
-      LyricSourceType.local => ResultSource.qq,
-    };
-    _activeLyricSourceType = _lyricSourceTypeFromResultSource(rs);
+    final sources = _autoOnlineResultSources();
+    if (sources.isEmpty) return Future<Lyric?>.value();
+    _activeLyricSourceType = _lyricSourceTypeFromResultSource(sources.first);
     log.lyric.info(
       'lyric.update',
       '按首选来源搜索在线歌词',
-      fields: {'mode': 'online', 'source': rs.name},
+      fields: {'mode': 'online', 'source': sources.first.name},
     );
     return _startOnlineLyricWithFallback(
       audio: nowPlaying,
-      preferredSource: rs,
+      sources: sources,
       requestToken: requestToken,
       audioPath: audioPath,
     );

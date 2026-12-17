@@ -1,4 +1,4 @@
-#ifndef SourceDir
+﻿#ifndef SourceDir
   #error SourceDir is required
 #endif
 #ifndef AppVersion
@@ -7,6 +7,7 @@
 
 #define AppName "Pure Music"
 #define AppExeName "pure_music.exe"
+#define AppUserModelId "PureMusic.Player.Desktop"
 
 [Setup]
 AppId={{42C4470A-72BE-49A0-B32F-DF7A941DD48C}
@@ -40,6 +41,7 @@ VersionInfoCopyright=Copyright (C) 2026 qingyueyin
 VersionInfoProductName={#AppName}
 VersionInfoProductVersion={#AppVersion}
 VersionInfoVersion={#AppVersion}.0
+VersionInfoTextVersion={#AppVersion}
 WizardStyle=modern dynamic
 DisableWelcomePage=no
 DisableReadyPage=no
@@ -101,10 +103,17 @@ Type: filesandordirs; Name: "{app}\ffmpeg"
 Type: filesandordirs; Name: "{app}\desktop_lyric"
 ; 第三方许可声明随版本变化，覆盖安装前清空，避免旧版 NOTICE 残留。
 Type: filesandordirs; Name: "{app}\licenses"
+; 旧布局把运行库平铺在 exe 旁边，升级后会遮住 dll\ 子目录里的新版本
+; （exe 目录的 DLL 搜索优先级更高），启动时绑定哈希对不上直接起不来。
+Type: files; Name: "{app}\rust_lib_pure_music.dll"
+Type: files; Name: "{app}\sqlite3.dll"
+Type: files; Name: "{app}\dartjni.dll"
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
+; AppUserModelID 与进程设置的 AUMID 一致，任务栏固定项与媒体控件才不会身份分裂。
+; 该参数自 Inno Setup 5.5 起支持（本脚本已要求 6.3+，无需版本判断）。
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; AppUserModelID: "{#AppUserModelId}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; AppUserModelID: "{#AppUserModelId}"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Pure Music"; ValueType: string; ValueName: "InstallLocation"; ValueData: "{app}"; Flags: uninsdeletekey
@@ -140,6 +149,51 @@ end;
 function ShouldAutoStart: Boolean;
 begin
   Result := CmdLineParamExists('/AUTOSTART');
+end;
+
+// CloseApplications 的 Restart Manager 只会发 WM_CLOSE，本应用托盘常驻时
+// 收到它只会藏进托盘不会退出，安装器的「关闭应用程序」形同虚设。
+// 这里自行检测并终止：先普通 taskkill（设置成关闭即退出的用户能体面退出），
+// 等 3 秒还在就强制结束进程树；队列与进度已持久化，强杀无数据损失。
+function IsProcessRunning(const ImageName: String): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := False;
+  if not Exec(
+      ExpandConstant('{sys}\cmd.exe'),
+      Format('/C tasklist /FI "IMAGENAME eq %s" 2>nul | find /I "%s" >nul', [ImageName, ImageName]),
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Exit;
+  Result := (ResultCode = 0);
+end;
+
+procedure KillAppProcesses;
+var
+  ResultCode: Integer;
+  Images: TArrayOfString;
+  I: Integer;
+begin
+  SetArrayLength(Images, 2);
+  Images[0] := '{#AppExeName}';
+  Images[1] := 'desktop_lyric.exe';
+  for I := 0 to GetArrayLength(Images) - 1 do
+  begin
+    if not IsProcessRunning(Images[I]) then
+      Continue;
+    Exec(ExpandConstant('{sys}\taskkill.exe'), Format('/IM "%s"', [Images[I]]),
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(3000);
+    if IsProcessRunning(Images[I]) then
+      Exec(ExpandConstant('{sys}\taskkill.exe'), Format('/F /T /IM "%s"', [Images[I]]),
+        '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  KillAppProcesses;
 end;
 
 function DirectoryHasEntries(const Path: String): Boolean;
@@ -343,6 +397,9 @@ var
   Paths: String;
   FailedPaths: String;
 begin
+  if CurUninstallStep = usUninstall then
+    KillAppProcesses;
+
   if CurUninstallStep <> usPostUninstall then
     Exit;
 

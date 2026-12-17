@@ -3,10 +3,10 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart';
 import 'package:provider/provider.dart';
 
 import 'package:pure_music/native/bass/bass_player.dart';
+import 'package:pure_music/core/perf_probe.dart';
 import 'package:pure_music/play_service/playback_service.dart';
 import 'package:pure_music/core/window_render_gate.dart';
 
@@ -31,17 +31,19 @@ class SpectrumBar extends StatefulWidget {
   State<SpectrumBar> createState() => _SpectrumBarState();
 }
 
-class _SpectrumBarState extends State<SpectrumBar>
-    with SingleTickerProviderStateMixin {
+class _SpectrumBarState extends State<SpectrumBar> {
   static const _lerpDurationMs = 110.0;
   static const _maxStepSeconds = 0.1;
   static const _settleEpsilon = 0.004;
+  // 插值按 30fps 刷新即可，避免 144Hz 屏上白跑 4 倍绘制
+  static const _paintInterval = Duration(milliseconds: 50);
 
   late final PlaybackService _playback;
   StreamSubscription<Float32List>? _subscription;
   final _repaint = _RepaintTick();
   final _frame = _SpectrumFrame();
-  Ticker? _ticker;
+  Timer? _paintTimer;
+  final Stopwatch _paintClock = Stopwatch();
   Duration _lastTick = Duration.zero;
 
   Float32List _from = Float32List(0);
@@ -50,6 +52,7 @@ class _SpectrumBarState extends State<SpectrumBar>
   bool _reduceMotion = false;
   bool _windowFramesEnabled = true;
   bool _backgroundIdle = false;
+  bool _tickerModeEnabled = true;
 
   @override
   void initState() {
@@ -70,8 +73,7 @@ class _SpectrumBarState extends State<SpectrumBar>
     _backgroundIdle = WindowRenderGate.instance.backgroundIdle.value;
     _syncSpectrumSubscription();
     if (_backgroundIdle) {
-      _ticker?.stop();
-      _lastTick = Duration.zero;
+      _stopPaintTimer();
       _clearFrameToBaseline();
     }
   }
@@ -82,8 +84,7 @@ class _SpectrumBarState extends State<SpectrumBar>
     if (!_windowFramesEnabled) {
       _subscription?.cancel();
       _subscription = null;
-      _ticker?.stop();
-      _lastTick = Duration.zero;
+      _stopPaintTimer();
       _clearFrameToBaseline();
       return;
     }
@@ -92,7 +93,11 @@ class _SpectrumBarState extends State<SpectrumBar>
 
   void _syncSpectrumSubscription() {
     final shouldListen =
-        _windowFramesEnabled && !_backgroundIdle && !_reduceMotion;
+        _windowFramesEnabled &&
+        !_backgroundIdle &&
+        !_reduceMotion &&
+        _tickerModeEnabled &&
+        PerfLayers.spectrum;
     if (shouldListen) {
       _subscription ??= _playback.spectrumDisplayStream.listen(_onData);
       return;
@@ -104,12 +109,20 @@ class _SpectrumBarState extends State<SpectrumBar>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final tickerModeEnabled = TickerMode.valuesOf(context).enabled;
+    if (tickerModeEnabled != _tickerModeEnabled) {
+      _tickerModeEnabled = tickerModeEnabled;
+      if (!tickerModeEnabled) {
+        _stopPaintTimer();
+        _clearFrameToBaseline();
+      }
+      _syncSpectrumSubscription();
+    }
     final reduce = MediaQuery.disableAnimationsOf(context);
     if (reduce != _reduceMotion) {
       _reduceMotion = reduce;
       if (reduce) {
-        _ticker?.stop();
-        _lastTick = Duration.zero;
+        _stopPaintTimer();
         _clearFrameToBaseline();
       }
       _syncSpectrumSubscription();
@@ -126,7 +139,7 @@ class _SpectrumBarState extends State<SpectrumBar>
     );
     _playback.playerStateNotifier.removeListener(_onPlayerStateChanged);
     _subscription?.cancel();
-    _ticker?.dispose();
+    _stopPaintTimer();
     _repaint.dispose();
     super.dispose();
   }
@@ -135,6 +148,7 @@ class _SpectrumBarState extends State<SpectrumBar>
     if (!mounted ||
         !_windowFramesEnabled ||
         _backgroundIdle ||
+        !_tickerModeEnabled ||
         data.isEmpty) {
       return;
     }
@@ -154,7 +168,7 @@ class _SpectrumBarState extends State<SpectrumBar>
     _from.setAll(0, _frame.values);
     _to.setAll(0, data);
     _t = 0.0;
-    _ensureTicker();
+    _ensurePaintTimer();
   }
 
   void _onPlayerStateChanged() {
@@ -176,7 +190,7 @@ class _SpectrumBarState extends State<SpectrumBar>
     _from.setAll(0, _frame.values);
     _to.fillRange(0, _to.length, 0.0);
     _t = 0.0;
-    _ensureTicker();
+    _ensurePaintTimer();
   }
 
   void _clearFrameToBaseline() {
@@ -192,12 +206,23 @@ class _SpectrumBarState extends State<SpectrumBar>
     _repaint.bump();
   }
 
-  void _ensureTicker() {
-    final ticker = _ticker ??= createTicker(_onTick);
-    if (!ticker.isActive) {
-      _lastTick = Duration.zero;
-      ticker.start();
-    }
+  void _ensurePaintTimer() {
+    if (!_tickerModeEnabled) return;
+    if (_paintTimer != null) return;
+    _lastTick = Duration.zero;
+    _paintClock
+      ..reset()
+      ..start();
+    _paintTimer = Timer.periodic(_paintInterval, (_) {
+      _onTick(_paintClock.elapsed);
+    });
+  }
+
+  void _stopPaintTimer() {
+    _paintTimer?.cancel();
+    _paintTimer = null;
+    _paintClock.stop();
+    _lastTick = Duration.zero;
   }
 
   void _onTick(Duration elapsed) {
@@ -224,26 +249,28 @@ class _SpectrumBarState extends State<SpectrumBar>
       if (settled) {
         _frame.values.setAll(0, _to);
         _repaint.bump();
-        _ticker?.stop();
+        _stopPaintTimer();
       }
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    return RepaintBoundary(
-      child: SizedBox(
-        height: widget.height,
-        width: double.infinity,
-        child: CustomPaint(
-          painter: _SpectrumBarsPainter(
-            frame: _frame,
-            color: widget.color,
-            repaint: _repaint,
-          ),
+    PerfProbe.countBuild('SpectrumBar');
+    if (!PerfLayers.spectrum) return const SizedBox.shrink();
+    final content = SizedBox(
+      height: widget.height,
+      width: double.infinity,
+      child: CustomPaint(
+        painter: _SpectrumBarsPainter(
+          frame: _frame,
+          color: widget.color,
+          repaint: _repaint,
         ),
       ),
     );
+    // 不再单独成层：同帧脏层越多，引擎每帧的临时分配越多（见 MEM_LOOP）
+    return content;
   }
 }
 
@@ -270,6 +297,8 @@ class _SpectrumBarsPainter extends CustomPainter {
   static const _maxBarWidth = 8.0;
   static const _widthRatio = 0.58;
   static const _minBar = 3.5;
+  static const _barCount = 64;
+  static const _alphaLevels = 12;
   static const _visualGain = 1.25;
   static const _visualCurve = 0.9;
   static final List<double> _curveTable = List<double>.generate(
@@ -280,12 +309,25 @@ class _SpectrumBarsPainter extends CustomPainter {
   static const _maxAlpha = 0.68;
 
   final Paint _barPaint = Paint()..isAntiAlias = true;
+  // 每帧 64 根柱的高度和透明度档位；预分配，绘制中不再建对象。
+  final Float32List _barHeights = Float32List(_barCount);
+  final Uint8List _barLevels = Uint8List(_barCount);
+  // 12 档透明度颜色只在建 painter 时算一次，每帧只换 Paint.color。
+  late final List<Color> _levelColors = List<Color>.generate(_alphaLevels, (
+    level,
+  ) {
+    final t = level / (_alphaLevels - 1);
+    return color.withValues(
+      alpha: _minAlpha + (_maxAlpha - _minAlpha) * t,
+    );
+  }, growable: false);
 
   @override
   void paint(Canvas canvas, Size size) {
     final values = frame.values;
     if (values.isEmpty || size.width <= 0 || size.height <= 0) return;
-    final count = values.length;
+    final sourceCount = values.length;
+    final count = math.min(sourceCount, _barCount);
     final slot = size.width / count;
     final stretched = slot * _widthRatio;
     final barWidth = stretched > _maxBarWidth ? _maxBarWidth : stretched;
@@ -294,29 +336,42 @@ class _SpectrumBarsPainter extends CustomPainter {
     if (maxHeight <= _minBar) return;
     final radius = Radius.circular(barWidth > 4.0 ? 2.0 : barWidth / 2);
     final inset = (slot - barWidth) / 2;
-    // rawValue^0.9 查表：0.001 精度内曲线无肉眼差，省每柱一次 pow。
+    // rawValue^0.9 查表：0.001 精度内曲线无肉眼差，30fps 下省每柱一次 pow
     for (var i = 0; i < count; i++) {
-      final rawValue = values[i].clamp(0.0, 1.0).toDouble();
-      final value =
-          (_curveTable[(rawValue * 1000).round()] * _visualGain)
-              .clamp(0.0, 1.0)
-              .toDouble();
-      final barHeight = _minBar + (maxHeight - _minBar) * value;
-      _barPaint.color = color.withValues(
-        alpha: _minAlpha + (_maxAlpha - _minAlpha) * value,
-      );
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(
-          Rect.fromLTWH(
-            i * slot + inset,
-            size.height - barHeight,
-            barWidth,
-            barHeight,
+      final sourceIndex = count == sourceCount
+          ? i
+          : (i * sourceCount ~/ count).clamp(0, sourceCount - 1);
+      final raw = values[sourceIndex];
+      final rawValue = raw <= 0.0
+          ? 0.0
+          : raw >= 1.0
+          ? 1.0
+          : raw;
+      var value = _curveTable[(rawValue * 1000).round()] * _visualGain;
+      if (value > 1.0) value = 1.0;
+      _barHeights[i] = _minBar + (maxHeight - _minBar) * value;
+      _barLevels[i] = (value * (_alphaLevels - 1)).round();
+    }
+    // 直接 drawRRect，不用 Path：每帧 12 个 SkPath 是原生分配，回收依赖
+    // GC finalizer，滞后时表现为 private 持续上涨（实测 +13.4MB/min）。
+    for (var level = 0; level < _alphaLevels; level++) {
+      _barPaint.color = _levelColors[level];
+      for (var i = 0; i < count; i++) {
+        if (_barLevels[i] != level) continue;
+        final barHeight = _barHeights[i];
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(
+              i * slot + inset,
+              size.height - barHeight,
+              barWidth,
+              barHeight,
+            ),
+            radius,
           ),
-          radius,
-        ),
-        _barPaint,
-      );
+          _barPaint,
+        );
+      }
     }
   }
 

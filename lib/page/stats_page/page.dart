@@ -245,23 +245,7 @@ class _StatsPageState extends State<StatsPage> {
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: List.generate(_tabs.length, (i) {
-              final selected = _currentIndex == i;
-              final canSwitch = canSwitchTab(
-                currentIndex: _currentIndex,
-                targetIndex: i,
-              );
-              return _tabButton(scheme, i, selected, canSwitch);
-            }),
-          ),
-          const SizedBox(height: Spacing.md),
-          if (_currentIndex == 0 || _currentIndex == 3) ...[
-            const SizedBox(height: Spacing.md),
-            _periodBar(scheme),
-          ],
+          _filterHeader(scheme),
           const SizedBox(height: Spacing.lg),
           Expanded(
             child: DirectionalTabView(
@@ -312,6 +296,36 @@ class _StatsPageState extends State<StatsPage> {
     return _topPlayed
         ?.where((entry) => library.audioByPath(entry.path) != null)
         .toList(growable: false);
+  }
+
+  /// 标签行与时段条按可用宽度排布，时段条始终单独一行。
+  Widget _filterHeader(ColorScheme scheme) {
+    final showPeriod = _currentIndex == 0 || _currentIndex == 3;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _tabBar(scheme),
+        if (showPeriod) ...[
+          const SizedBox(height: Spacing.md),
+          _periodBar(scheme),
+        ],
+      ],
+    );
+  }
+
+  Widget _tabBar(ColorScheme scheme) {
+    return Wrap(
+      spacing: Spacing.sm,
+      runSpacing: Spacing.sm,
+      children: List.generate(_tabs.length, (i) {
+        final selected = _currentIndex == i;
+        final canSwitch = canSwitchTab(
+          currentIndex: _currentIndex,
+          targetIndex: i,
+        );
+        return _tabButton(scheme, i, selected, canSwitch);
+      }),
+    );
   }
 
   int _distinctArtistCount(List<Audio> audios) {

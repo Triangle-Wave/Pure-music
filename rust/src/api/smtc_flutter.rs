@@ -61,7 +61,7 @@ pub struct SMTCFlutter {
     hidden_window: Option<HWND>,
     duration_ms: Mutex<u32>,
     progress_ms: AtomicU64,
-    last_path: Mutex<Option<String>>,
+    last_path: Arc<Mutex<Option<String>>>,
     last_title: Mutex<Option<String>>,
     last_artist: Mutex<Option<String>>,
     last_album: Mutex<Option<String>>,
@@ -72,6 +72,12 @@ pub struct SMTCFlutter {
     thumbnail_pending: Arc<Mutex<Option<(String, u64)>>>,
     thumbnail_wake: Arc<Condvar>,
     thumbnail_closed: Arc<AtomicBool>,
+    thumbnail_applied_path: Arc<Mutex<Option<String>>>,
+}
+
+/// 同一首歌的封面已经交过就不要再解码。
+pub(crate) fn should_queue_smtc_thumbnail(applied_path: Option<&str>, path: &str) -> bool {
+    applied_path != Some(path)
 }
 
 #[derive(Debug)]
@@ -377,10 +383,18 @@ impl SMTCFlutter {
 
         let display_revision = Arc::new(AtomicU64::new(0));
         let display_lock = Arc::new(Mutex::new(()));
+        let last_path = Arc::new(Mutex::new(None));
+        // 已解析的缩略图字节（路径 → 图片）只活在工人线程里：
+        // 刷新显示重交封面时按路径命中复用，不重复读文件。
+        let thumbnail_picture = Arc::new(Mutex::new(None));
+        let thumbnail_applied_path = Arc::new(Mutex::new(None));
         let (thumbnail_pending, thumbnail_wake, thumbnail_closed) = Self::_start_thumbnail_worker(
             _smtc.clone(),
             Arc::clone(&display_revision),
             Arc::clone(&display_lock),
+            Arc::clone(&last_path),
+            Arc::clone(&thumbnail_picture),
+            Arc::clone(&thumbnail_applied_path),
         );
 
         Ok(Self {
@@ -389,7 +403,7 @@ impl SMTCFlutter {
             hidden_window: created_hidden.then_some(hwnd),
             duration_ms: Mutex::new(0),
             progress_ms: AtomicU64::new(0),
-            last_path: Mutex::new(None),
+            last_path,
             last_title: Mutex::new(None),
             last_artist: Mutex::new(None),
             last_album: Mutex::new(None),
@@ -400,6 +414,7 @@ impl SMTCFlutter {
             thumbnail_pending,
             thumbnail_wake,
             thumbnail_closed,
+            thumbnail_applied_path,
         })
     }
 
@@ -583,6 +598,12 @@ impl SMTCFlutter {
 
         let path = self.last_path.lock().ok().and_then(|guard| guard.clone());
         if let Some(path) = path {
+            // 重新注册会话后系统端不保留封面：清掉“已提交”标记，让 worker
+            // 把当前这首先重交一次。同曲目会命中解码缓存，不会重读文件；
+            // 不清标记的话，下面这次提交会被去重挡掉，封面就一直空着。
+            if let Ok(mut applied) = self.thumbnail_applied_path.lock() {
+                *applied = None;
+            }
             self._queue_thumbnail_update(HSTRING::from(path), revision);
         }
 
@@ -603,17 +624,27 @@ impl SMTCFlutter {
             Err(poisoned) => *poisoned.into_inner() = 0,
         }
         self.progress_ms.store(0, Ordering::Release);
+        if let Ok(mut applied) = self.thumbnail_applied_path.lock() {
+            *applied = None;
+        }
         self._smtc.SetPlaybackStatus(MediaPlaybackStatus::Stopped)?;
         self._smtc.SetIsEnabled(false)?;
         Ok(())
     }
 
     fn _queue_thumbnail_update(&self, path: HSTRING, revision: u64) {
+        let path_string = path.to_string();
+        // 同一首歌的封面已经提交过就不再重复解码。
+        if let Ok(applied) = self.thumbnail_applied_path.lock() {
+            if !should_queue_smtc_thumbnail(applied.as_deref(), &path_string) {
+                return;
+            }
+        }
         if let Ok(mut pending) = self.thumbnail_pending.lock() {
             if self.thumbnail_closed.load(Ordering::Acquire) {
                 return;
             }
-            *pending = Some((path.to_string(), revision));
+            *pending = Some((path_string, revision));
             self.thumbnail_wake.notify_one();
         }
     }
@@ -658,10 +689,27 @@ impl SMTCFlutter {
         Ok(())
     }
 
+    /// 解析缩略图图片字节：先查缓存，未命中再从文件抠内嵌封面。
+    fn _resolve_thumbnail(
+        path: &str,
+        picture_cache: &Mutex<Option<(String, Vec<u8>)>>,
+    ) -> Option<Vec<u8>> {
+        let cached = match picture_cache.lock() {
+            Ok(guard) => guard.as_ref().and_then(|(cached_path, data)| {
+                (cached_path.as_str() == path).then(|| data.clone())
+            }),
+            Err(_) => None,
+        };
+        cached.or_else(|| tag_reader::get_embedded_picture_from_path(path, 256, 256))
+    }
+
     fn _start_thumbnail_worker(
         smtc: SystemMediaTransportControls,
         display_revision: Arc<AtomicU64>,
         display_lock: Arc<Mutex<()>>,
+        last_path: Arc<Mutex<Option<String>>>,
+        picture_cache: Arc<Mutex<Option<(String, Vec<u8>)>>>,
+        thumbnail_applied_path: Arc<Mutex<Option<String>>>,
     ) -> (
         Arc<Mutex<Option<(String, u64)>>>,
         Arc<Condvar>,
@@ -673,6 +721,7 @@ impl SMTCFlutter {
         let worker_pending = Arc::clone(&pending);
         let worker_wake = Arc::clone(&wake);
         let worker_closed = Arc::clone(&closed);
+        let worker_applied_path = Arc::clone(&thumbnail_applied_path);
         let spawn_result = std::thread::Builder::new()
             .name("smtc-thumbnail".to_string())
             .spawn(move || {
@@ -687,26 +736,52 @@ impl SMTCFlutter {
                 }
                 let _winrt_guard = WinRtThreadGuard;
                 loop {
-                    let job = match Self::_wait_for_job(&worker_pending, &worker_wake, &worker_closed) {
-                        Some(job) => job,
-                        None => return,
-                    };
-                    let thumbnail = match Self::_try_get_thumbnail(&HSTRING::from(job.0)) {
-                        Ok(thumbnail) => thumbnail,
-                        Err(error) => {
-                            log::warn!(target: "smtc", "SMTC: thumbnail err: {}", error);
-                            None
-                        }
-                    };
+                    let (job_path, revision) =
+                        match Self::_wait_for_job(&worker_pending, &worker_wake, &worker_closed) {
+                            Some(job) => job,
+                            None => return,
+                        };
+                    let picture = Self::_resolve_thumbnail(&job_path, &picture_cache);
                     let _display_guard = match display_lock.lock() {
                         Ok(guard) => guard,
                         Err(poisoned) => poisoned.into_inner(),
                     };
-                    if display_revision.load(Ordering::Acquire) != job.1 {
+                    if display_revision.load(Ordering::Acquire) != revision {
                         continue;
                     }
+                    // 封面抓取是异步的：曲目已经切走的字节直接丢弃。
+                    let current = match last_path.lock() {
+                        Ok(guard) => guard.clone(),
+                        Err(poisoned) => poisoned.into_inner().clone(),
+                    };
+                    if current.as_deref() != Some(job_path.as_str()) {
+                        continue;
+                    }
+                    if let Some(data) = &picture {
+                        if let Ok(mut cache) = picture_cache.lock() {
+                            *cache = Some((job_path.clone(), data.clone()));
+                        }
+                    }
+                    let thumbnail = match &picture {
+                        Some(data) => match Self::_ras_ref_from_pic_data(data) {
+                            Ok(reference) => Some(reference),
+                            Err(error) => {
+                                log::warn!(
+                                    target: "smtc",
+                                    "SMTC: thumbnail decode err: {}",
+                                    error
+                                );
+                                None
+                            }
+                        },
+                        None => None,
+                    };
                     if let Err(error) = Self::_apply_thumbnail(&smtc, thumbnail) {
                         log::warn!(target: "smtc", "SMTC: thumbnail update err: {}", error);
+                        continue;
+                    }
+                    if let Ok(mut applied) = worker_applied_path.lock() {
+                        *applied = Some(job_path);
                     }
                 }
             });
@@ -764,21 +839,16 @@ impl SMTCFlutter {
             progress_ms: self.progress_ms.load(Ordering::Acquire),
         })
     }
+}
 
-    /// 尝试获取缩略图引用，返回 None 表示无缩略图（非错误）
-    fn _try_get_thumbnail(
-        path: &HSTRING,
-    ) -> Result<Option<RandomAccessStreamReference>, windows::core::Error> {
-        if let Some(pic_data) =
-            tag_reader::get_embedded_picture_from_path(&path.to_string(), 256, 256)
-        {
-            return Ok(Some(Self::_ras_ref_from_pic_data(&pic_data)?));
-        }
-        log::debug!(
-            target: "smtc",
-            "SMTC: no embedded picture for {}",
-            path.to_string()
-        );
-        Ok(None)
+#[cfg(test)]
+mod tests {
+    use super::should_queue_smtc_thumbnail;
+
+    #[test]
+    fn same_track_does_not_decode_artwork_again() {
+        assert!(!should_queue_smtc_thumbnail(Some("a.flac"), "a.flac"));
+        assert!(should_queue_smtc_thumbnail(None, "a.flac"));
+        assert!(should_queue_smtc_thumbnail(Some("a.flac"), "b.flac"));
     }
 }

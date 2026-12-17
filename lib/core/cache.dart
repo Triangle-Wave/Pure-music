@@ -8,6 +8,7 @@ import 'dart:ui' as ui;
 import 'package:pure_music/core/color_extraction.dart';
 import 'package:pure_music/core/cover_disk_cache.dart';
 import 'package:pure_music/core/database.dart';
+import 'package:pure_music/core/perf_probe.dart';
 import 'package:pure_music/core/utils.dart';
 import 'package:pure_music/core/workload_policy.dart';
 import 'package:pure_music/library/audio_library.dart';
@@ -453,6 +454,9 @@ class _LruMap<K, V> {
 
   int get length => _map.length;
 
+  /// 最久没被用到的键。空表时为空。
+  K? get oldestKey => _map.isEmpty ? null : _map.keys.first;
+
   void removeWhere(bool Function(K key) test) {
     final keys = _map.keys.where(test).toList(growable: false);
     for (final key in keys) {
@@ -460,9 +464,17 @@ class _LruMap<K, V> {
     }
   }
 
-  void trimToSize(int size) {
+  /// 超过上限时从最久未用的键开始删，[keep] 为真的键不动。
+  void trimToSize(int size, {bool Function(K key)? keep}) {
     while (_map.length > size) {
-      final oldestKey = _map.keys.first;
+      K? oldestKey;
+      for (final key in _map.keys) {
+        if (keep == null || !keep(key)) {
+          oldestKey = key;
+          break;
+        }
+      }
+      if (oldestKey == null) return;
       final removed = _map.remove(oldestKey);
       if (removed != null) _discard(oldestKey, removed, evict: true);
     }
@@ -590,6 +602,8 @@ class _StableCoverImage extends ImageProvider<_StableCoverKey> {
     _StableCoverKey key,
     ImageDecoderCallback decode,
   ) async {
+    final watch = Stopwatch()..start();
+    final bytesCached = initialBytes != null;
     final bytes =
         initialBytes ??
         await CoverImageCache.instance._loadBytesAt(
@@ -599,6 +613,7 @@ class _StableCoverImage extends ImageProvider<_StableCoverKey> {
           pixelRatio: key.pixelRatio,
           pictureIndex: key.pictureIndex < 0 ? null : key.pictureIndex,
         );
+    final bytesMicros = watch.elapsedMicroseconds;
     if (bytes == null) {
       throw StateError('Cover image is unavailable: ${key.path}');
     }
@@ -607,29 +622,57 @@ class _StableCoverImage extends ImageProvider<_StableCoverKey> {
     final targetWidth = (key.width * key.pixelRatio).round();
     final targetHeight = (key.height * key.pixelRatio).round();
     if (targetWidth <= 0 || targetHeight <= 0) {
-      return decode(buffer);
+      final fallback = await decode(buffer);
+      if (!PerfProbe.enabled) return fallback;
+      return _ProbedCodec(
+        fallback,
+        path: key.path,
+        targetWidth: targetWidth,
+        targetHeight: targetHeight,
+        intrinsicWidth: 0,
+        intrinsicHeight: 0,
+        bytesMicros: bytesMicros,
+        bytesCached: bytesCached,
+        startMicros: watch.elapsedMicroseconds,
+      );
     }
+    var intrinsicWidth = 0;
+    var intrinsicHeight = 0;
     try {
-      // 按请求的物理尺寸解码，避免大封面按原图解码后再整张上传纹理。
-      return await ui.instantiateImageCodecWithSize(
+      // 按请求的物理尺寸解码，避免大封面按原图解码后再整张上传纹理（raster 尖峰）。
+      final codec = await ui.instantiateImageCodecWithSize(
         buffer,
-        getTargetSize: (intrinsicWidth, intrinsicHeight) {
-          if (intrinsicWidth <= targetWidth &&
-              intrinsicHeight <= targetHeight) {
+        getTargetSize: (intrinsicWidthIn, intrinsicHeightIn) {
+          intrinsicWidth = intrinsicWidthIn;
+          intrinsicHeight = intrinsicHeightIn;
+          if (intrinsicWidthIn <= targetWidth &&
+              intrinsicHeightIn <= targetHeight) {
             return ui.TargetImageSize(
-              width: intrinsicWidth,
-              height: intrinsicHeight,
+              width: intrinsicWidthIn,
+              height: intrinsicHeightIn,
             );
           }
           final scale = min(
-            targetWidth / intrinsicWidth,
-            targetHeight / intrinsicHeight,
+            targetWidth / intrinsicWidthIn,
+            targetHeight / intrinsicHeightIn,
           );
           return ui.TargetImageSize(
-            width: max(1, (intrinsicWidth * scale).round()),
-            height: max(1, (intrinsicHeight * scale).round()),
+            width: max(1, (intrinsicWidthIn * scale).round()),
+            height: max(1, (intrinsicHeightIn * scale).round()),
           );
         },
+      );
+      if (!PerfProbe.enabled) return codec;
+      return _ProbedCodec(
+        codec,
+        path: key.path,
+        targetWidth: targetWidth,
+        targetHeight: targetHeight,
+        intrinsicWidth: intrinsicWidth,
+        intrinsicHeight: intrinsicHeight,
+        bytesMicros: bytesMicros,
+        bytesCached: bytesCached,
+        startMicros: watch.elapsedMicroseconds,
       );
     } catch (error, stackTrace) {
       // 目标尺寸解码不可用时退回整张解码，封面仍可显示。
@@ -639,22 +682,102 @@ class _StableCoverImage extends ImageProvider<_StableCoverKey> {
         '[cache] sized cover decode failed, fallback to full decode: $error',
         stackTrace: stackTrace,
       );
-      return decode(await ui.ImmutableBuffer.fromUint8List(bytes));
+      final fallback = await decode(
+        await ui.ImmutableBuffer.fromUint8List(bytes),
+      );
+      if (!PerfProbe.enabled) return fallback;
+      return _ProbedCodec(
+        fallback,
+        path: key.path,
+        targetWidth: targetWidth,
+        targetHeight: targetHeight,
+        intrinsicWidth: 0,
+        intrinsicHeight: 0,
+        bytesMicros: bytesMicros,
+        bytesCached: bytesCached,
+        startMicros: watch.elapsedMicroseconds,
+      );
     }
   }
+}
+
+/// 只测量封面首帧解码耗时与输出尺寸，不改解码行为。
+class _ProbedCodec implements ui.Codec {
+  _ProbedCodec(
+    this._inner, {
+    required this.path,
+    required this.targetWidth,
+    required this.targetHeight,
+    required this.intrinsicWidth,
+    required this.intrinsicHeight,
+    required this.bytesMicros,
+    required this.bytesCached,
+    required this.startMicros,
+  });
+
+  final ui.Codec _inner;
+  final String path;
+  final int targetWidth;
+  final int targetHeight;
+  final int intrinsicWidth;
+  final int intrinsicHeight;
+  final int bytesMicros;
+  final bool bytesCached;
+  final int startMicros;
+  bool _reported = false;
+
+  @override
+  int get frameCount => _inner.frameCount;
+
+  @override
+  int get repetitionCount => _inner.repetitionCount;
+
+  @override
+  Future<ui.FrameInfo> getNextFrame() async {
+    if (_reported) return _inner.getNextFrame();
+    final watch = Stopwatch()..start();
+    final frame = await _inner.getNextFrame();
+    watch.stop();
+    _reported = true;
+    PerfProbe.event('cover.decode', {
+      'pathId': path.hashCode.toUnsigned(32).toRadixString(16),
+      'targetW': targetWidth,
+      'targetH': targetHeight,
+      'intrinsicW': intrinsicWidth,
+      'intrinsicH': intrinsicHeight,
+      'outW': frame.image.width,
+      'outH': frame.image.height,
+      'bytesMs': bytesMicros / 1000,
+      'bytesCached': bytesCached,
+      'codecMs': startMicros / 1000,
+      'decodeMs': watch.elapsedMicroseconds / 1000,
+    });
+    return frame;
+  }
+
+  @override
+  void dispose() => _inner.dispose();
 }
 
 class CoverImageCache {
   static final instance = CoverImageCache._();
   CoverImageCache._();
 
+  static const int _smallByteBudget = 8 * 1024 * 1024;
+  static const int _mediumByteBudget = 6 * 1024 * 1024;
+  static const int _largeByteBudget = 8 * 1024 * 1024;
+
+  /// 测试里把小图预算改小，用来验证超限会赶走旧图。
+  @visibleForTesting
+  int? debugSmallByteBudget;
+
   late final _small = _LruMap<String, ImageProvider>(
-    2048,
+    256,
     onRemove: (key, _) => _smallBytes.remove(key),
     onEvict: (_, provider) => unawaited(provider.evict()),
   );
   late final _medium = _LruMap<String, ImageProvider>(
-    256,
+    64,
     onRemove: (key, _) => _mediumBytes.remove(key),
     onEvict: (_, provider) => unawaited(provider.evict()),
   );
@@ -673,6 +796,7 @@ class CoverImageCache {
   final _persistentWarmCompleted = <String>{};
   final _persistentWarmPending = <String>{};
   late final _missing = _LruMap<String, bool>(512);
+
   final _coverLoadSemaphore = _AsyncSemaphore(
     backgroundWorkerConcurrencyFor(applicationProcessorBudget),
   );
@@ -724,6 +848,18 @@ class CoverImageCache {
       width: width,
       height: height,
     );
+    PerfProbe.event('cover.get', {
+      'pathId': path.hashCode.toUnsigned(32).toRadixString(16),
+      'width': width,
+      'height': height,
+      'tier': identical(tier, _large)
+          ? 'large'
+          : identical(tier, _medium)
+          ? 'medium'
+          : 'small',
+      'hit': cached != null,
+      'pending': _pending.containsKey(key),
+    });
     if (cached != null) {
       return cached;
     }
@@ -878,6 +1014,53 @@ class CoverImageCache {
     final bytesMap = _bytesMapFor(tier);
     bytesMap.remove(key);
     bytesMap[key] = bytes;
+    _trimTierToByteBudget(tier, bytesMap);
+  }
+
+  int _byteBudgetFor(_LruMap<String, ImageProvider> tier) {
+    if (identical(tier, _small)) {
+      return debugSmallByteBudget ?? _smallByteBudget;
+    }
+    if (identical(tier, _medium)) return _mediumByteBudget;
+    return _largeByteBudget;
+  }
+
+  /// 超过字节预算就从最久未用的图开始释放，刚放进去的那张留着。
+  void _trimTierToByteBudget(
+    _LruMap<String, ImageProvider> tier,
+    Map<String, int> bytesMap,
+  ) {
+    final budget = _byteBudgetFor(tier);
+    var total = 0;
+    for (final value in bytesMap.values) {
+      total += value;
+    }
+    while (total > budget && tier.length > 1) {
+      final oldest = tier.oldestKey;
+      if (oldest == null) return;
+      final size = bytesMap[oldest] ?? 0;
+      tier.remove(oldest);
+      total -= size;
+    }
+  }
+
+  @visibleForTesting
+  void rememberCoverForTesting({
+    required String path,
+    required int width,
+    required int height,
+    required Uint8List bytes,
+  }) {
+    final key = _coverKey(path, width, height);
+    final tier = _tierFor(width, height);
+    final provider = _stableImage(
+      path: path,
+      width: width,
+      height: height,
+      initialBytes: bytes,
+    );
+    tier.set(key, provider);
+    _trackBytes(key, tier, provider);
   }
 
   Map<String, int> _bytesMapFor(_LruMap<String, ImageProvider> tier) {
@@ -1104,11 +1287,12 @@ class CoverImageCache {
           }
         }
       }
-      return getPictureFromPath(
+      final bytes = await getPictureFromPath(
         path: path,
         width: physicalWidth,
         height: physicalHeight,
       );
+      return bytes;
     } finally {
       developer.Timeline.finishSync();
     }
@@ -1488,8 +1672,14 @@ class CoverImageCache {
     }
   }
 
+  /// 按上限缩小图缓存，当前播放曲目的图始终保留。
   void trimSmall({required int keepEntries}) {
-    _small.trimToSize(keepEntries.clamp(0, 96));
+    final keepPath = AudioLibrary.instance.currentPlayingPath;
+    final keepPrefix = keepPath == null || keepPath.isEmpty
+        ? null
+        : '$keepPath|';
+    bool keep(String key) => keepPrefix != null && key.startsWith(keepPrefix);
+    _small.trimToSize(keepEntries.clamp(0, 96), keep: keep);
   }
 
   void evictPath(String path) {

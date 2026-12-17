@@ -11,6 +11,7 @@ import 'package:pure_music/core/enums.dart';
 import 'package:pure_music/core/preference.dart';
 import 'package:pure_music/core/audio_dsp_settings.dart';
 import 'package:pure_music/core/equalizer_action_state.dart';
+import 'package:pure_music/core/window_render_gate.dart';
 import 'package:pure_music/native/bass/bass.dart' as bass;
 import 'package:pure_music/native/bass/bass_error_text.dart';
 import 'package:pure_music/native/bass/bass_fx.dart';
@@ -570,6 +571,17 @@ class BassPlayer {
   Timer? _positionUpdater;
   Duration? _positionUpdaterPeriod;
   int _positionUpdaterVersion = 0;
+  bool _windowGateListening = false;
+
+  // 窗口可见性变化时立即切换定时器间隔。
+  void _listenWindowGateOnce() {
+    if (_windowGateListening) return;
+    _windowGateListening = true;
+    WindowRenderGate.instance.framesEnabled.addListener(
+      _syncPositionUpdaterPeriod,
+    );
+  }
+
   late final StreamController<double> _positionStreamController;
   late final StreamController<Float32List> _spectrumStreamController;
   late final StreamController<Float32List> _spectrumDisplayStreamController;
@@ -952,6 +964,9 @@ class BassPlayer {
   }
 
   Duration _computeActiveTickPeriod() {
+    if (!WindowRenderGate.instance.framesEnabled.value) {
+      return _computeHiddenTickPeriod();
+    }
     if (_positionStreamController.hasListener) {
       return _computePlayingTickPeriod();
     }
@@ -961,8 +976,13 @@ class BassPlayer {
     return _computeIdleTickPeriod();
   }
 
+  Duration _computeHiddenTickPeriod() {
+    return const Duration(seconds: 1);
+  }
+
   void _startPositionUpdater() {
     if (_fstream == null) return;
+    _listenWindowGateOnce();
     final period = _computeActiveTickPeriod();
     if (_positionUpdater != null && _positionUpdaterPeriod == period) return;
     _positionUpdaterVersion++;
@@ -1048,6 +1068,8 @@ class BassPlayer {
 
   void _maybeUpdateSpectrum({PlayerState? knownState}) {
     if (_fstream == null) return;
+    // 窗口不可见时不取频谱数据，避免 FFT 和无谓的缓冲分配。
+    if (!WindowRenderGate.instance.framesEnabled.value) return;
     if (!_hasAnySpectrumListener) return;
     final state = knownState ?? playerState;
     if (state != PlayerState.playing) return;
@@ -3653,6 +3675,19 @@ class BassPlayer {
       return null;
     }
     _cancelTransition();
+    // 重新预备前先还掉上一份源，否则每次预备都漏一条解码流。
+    final previousPreparation = _smartPreparation;
+    if (previousPreparation != null &&
+        previousPreparation.transitionId == transitionId) {
+      return previousPreparation;
+    }
+    if (previousPreparation != null) {
+      if (!_smartIncomingNativeOwned) {
+        _bass.BASS_StreamFree(previousPreparation.incomingHandle);
+      }
+      _smartPreparation = null;
+      _smartIncomingNativeOwned = false;
+    }
     final incoming = _createSharedSource(audioPath);
     if (incoming == 0) return null;
     final incomingLength = _bass.BASS_ChannelBytes2Seconds(
@@ -3701,13 +3736,34 @@ class BassPlayer {
     if (preparation == null || preparation.transitionId != transitionId) {
       return null;
     }
+    _takeOverSmartPreparation(preparation);
+    return GaplessTransition(
+      id: transitionId,
+      path: preparation.path,
+      replayGainDb: preparation.replayGainDb,
+    );
+  }
+
+  /// native 已开始过渡、但 Dart 侧还没接管时，强制接管 incoming。
+  /// 取消/失败路径必须接管，否则没有句柄释放已经脱离混音器的旧流。
+  bool forceAdoptSmartTransition(int transitionId) {
+    if (_activeSmartTransitionId == transitionId) return true;
+    final preparation = _smartPreparation;
+    if (preparation == null || preparation.transitionId != transitionId) {
+      return false;
+    }
+    _takeOverSmartPreparation(preparation);
+    return true;
+  }
+
+  void _takeOverSmartPreparation(SmartTransitionPreparation preparation) {
     _smartOutgoingPath = _fPath;
     _fstream = preparation.incomingHandle;
     _fPath = preparation.path;
     _cachedLengthSeconds = preparation.lengthSeconds;
     _replayGainDb = preparation.replayGainDb;
     _smartOutgoingStream = preparation.outgoingHandle;
-    _activeSmartTransitionId = transitionId;
+    _activeSmartTransitionId = preparation.transitionId;
     _activeGaplessTransitionId = null;
     _smartPreparation = null;
     _smartIncomingNativeOwned = false;
@@ -3715,11 +3771,6 @@ class BassPlayer {
     _resetSpectrumSmoothing();
     _emitPositionSnapshot();
     _publishAudioFiles();
-    return GaplessTransition(
-      id: transitionId,
-      path: preparation.path,
-      replayGainDb: preparation.replayGainDb,
-    );
   }
 
   void completeSmartTransition(int transitionId) {
@@ -3728,11 +3779,34 @@ class BassPlayer {
     _smartOutgoingStream = null;
     _activeSmartTransitionId = null;
     if (outgoing != null && outgoing != _fstream) {
+      _bassMix?.channelRemove(outgoing);
       _bass.BASS_ChannelStop(outgoing);
       _bass.BASS_StreamFree(outgoing);
     }
     _smartOutgoingPath = null;
     _publishAudioFiles();
+  }
+
+  /// 处理 Dart 侧已错过事件的终止通知；只释放仍然属于该过渡的句柄。
+  void releaseLateSmartTransition(
+    int transitionId, {
+    required bool nativeStarted,
+    required bool incomingReleasedByNative,
+  }) {
+    if (_activeSmartTransitionId == transitionId) {
+      completeSmartTransition(transitionId);
+      return;
+    }
+    if (_smartPreparation?.transitionId != transitionId) return;
+    if (nativeStarted) {
+      forceAdoptSmartTransition(transitionId);
+      completeSmartTransition(transitionId);
+      return;
+    }
+    discardSmartTransition(
+      transitionId,
+      incomingReleasedByNative: incomingReleasedByNative,
+    );
   }
 
   ({
@@ -3787,6 +3861,11 @@ class BassPlayer {
     _queuedTransitionMode = null;
     _queuedTransitionMode = null;
     _activeGaplessTransitionId = null;
+    _smartPreparation = null;
+    _smartIncomingNativeOwned = false;
+    _activeSmartTransitionId = null;
+    _smartOutgoingStream = null;
+    _smartOutgoingPath = null;
     _fstream = null;
     _eqChannel = null;
     _bfxEqHandle = 0;
@@ -4311,6 +4390,29 @@ class BassPlayer {
     return true;
   }
 
+  /// 设备切换前 20ms 淡出，避免停流时的爆音。
+  Future<bool> fadeOutForDeviceSwitch() async {
+    if (_fstream == null ||
+        (playerState != PlayerState.playing &&
+            playerState != PlayerState.stalled)) {
+      return false;
+    }
+    const steps = 4;
+    const stepMs = 5;
+    for (var step = 1; step <= steps; step++) {
+      _pauseFadeGain = (1.0 - step / steps).clamp(0.0, 1.0);
+      _applyPlaybackGains();
+      await Future<void>.delayed(const Duration(milliseconds: stepMs));
+    }
+    return true;
+  }
+
+  void resetDeviceSwitchGain() {
+    if (_pauseFadeGain == 1.0) return;
+    _pauseFadeGain = 1.0;
+    _applyPlaybackGains();
+  }
+
   /// 睡眠定时淡出：把输出增益在 [duration] 内线性降到 0，不改变用户音量。
   void fadeOutForSleep(Duration duration) {
     _sleepFadeTimer?.cancel();
@@ -4500,6 +4602,7 @@ class BassPlayer {
     }
     // 两种模式各用自己记录的设备；目标模式未记录时按系统默认初始化。
     _preferredExclusive = exclusive;
+    var lastPos = 0.0;
     try {
       if (exclusive && !hasAudioSource) {
         const message = '独占模式未切换：当前没有可用的音频流';
@@ -4517,7 +4620,7 @@ class BassPlayer {
           );
         }
       }
-      final lastPos = position;
+      lastPos = position;
       final wasPlaying = playerState == PlayerState.playing;
       final targetVolume = _baseOutputVolume;
 
@@ -4544,18 +4647,28 @@ class BassPlayer {
         _positionUpdater = null;
         final oldHandle = _sharedOutputHandle!;
         final oldSource = _fstream!;
+        // 先停掉共享输出，让 BASS 立即释放设备，否则独占初始化会一直 BUSY
+        if (wasPlaying) _bass.BASS_ChannelStop(oldHandle);
         _fstream = decodeHandle;
         _streamWasapiExclusive = true;
         wasapiExclusive = true;
         try {
           _bassWasapiInit();
         } catch (err) {
+          log.bass.warn(
+            'legacy',
+            '[bass] wasapi exclusive init failed, fallback to shared: $err',
+          );
           _bass.BASS_StreamFree(decodeHandle);
           _fstream = oldSource;
           _streamWasapiExclusive = false;
           wasapiExclusive = false;
+          _wasapiOutputInfo = 'off';
           refreshEQ();
-          if (wasPlaying) _startPositionUpdater();
+          if (wasPlaying) {
+            _bass.BASS_ChannelStart(oldHandle);
+            _startPositionUpdater();
+          }
           showTextOnSnackBar('独占模式初始化失败', variant: ToastVariant.error);
           return false;
         }
@@ -4564,6 +4677,8 @@ class BassPlayer {
         _fadeOutOldStream(oldHandle);
         _removeEQ();
         _removeAudioEffects();
+        // 先指回旧源，避免释放旧链路时把新解码流一起释放
+        _fstream = oldSource;
         if (_mixerStream != null) {
           // 旧源按 detach 前的快照释放；decodeHandle 已绑定 WASAPI 输出，
           // 作为仍存活的句柄纳入保护，避免被兜底释放误停/误释放。
@@ -4574,6 +4689,7 @@ class BassPlayer {
         } else {
           _bass.BASS_ChannelStop(oldHandle);
           _bass.BASS_StreamFree(oldHandle);
+          _fstream = null;
         }
 
         // 4) 启动 WASAPI 输出
@@ -4637,6 +4753,10 @@ class BassPlayer {
       return wasapiExclusive == exclusive;
     } catch (err, trace) {
       log.bass.error('legacy', '切换独占模式失败', error: err, stackTrace: trace);
+      // 切换中途失败时回到共享输出，避免留下无效句柄
+      if (_streamWasapiExclusive || wasapiExclusive) {
+        _fallbackFromExclusive(seekPos: lastPos);
+      }
       showTextOnSnackBar('切换独占模式失败，请查看日志');
       _playerStateStreamController.add(playerState);
     }
@@ -5538,9 +5658,9 @@ class BassPlayer {
     _startPositionUpdater();
   }
 
-  void _fallbackFromExclusive() {
+  void _fallbackFromExclusive({double? seekPos}) {
     _cancelPendingPause();
-    final seekPos = position;
+    final resumePos = seekPos ?? position;
     final sourcePath = _fPath;
     _releaseWasapiOutput();
     if (_fstream != null) {
@@ -5554,7 +5674,7 @@ class BassPlayer {
       _positionUpdaterVersion++;
       _positionUpdater?.cancel();
       _positionUpdater = null;
-      _restoreSharedSource(sourcePath, seekPos);
+      _restoreSharedSource(sourcePath, resumePos);
     }
   }
 
@@ -5975,6 +6095,12 @@ class BassPlayer {
     _positionUpdaterVersion++;
     _positionUpdater?.cancel();
     _positionUpdater = null;
+    if (_windowGateListening) {
+      WindowRenderGate.instance.framesEnabled.removeListener(
+        _syncPositionUpdaterPeriod,
+      );
+      _windowGateListening = false;
+    }
     final smartPreparation = _smartPreparation;
     if (smartPreparation != null && !_smartIncomingNativeOwned) {
       _bass.BASS_StreamFree(smartPreparation.incomingHandle);

@@ -10,6 +10,7 @@ import 'package:pure_music/core/settings.dart';
 import 'package:pure_music/core/desktop_lyric_visibility.dart';
 import 'package:pure_music/core/sleep_blocker.dart';
 import 'package:pure_music/core/utils.dart';
+import 'package:pure_music/core/window_frame_probe.dart';
 import 'package:pure_music/core/window_render_gate.dart';
 import 'package:pure_music/library/audio_library.dart';
 import 'package:pure_music/library/playlist.dart';
@@ -34,7 +35,10 @@ class WindowLifecycleService with WindowListener, TrayListener {
   bool _playbackListenersBound = false;
   bool _desktopLyricListenersBound = false;
   Timer? _bindRetryTimer;
-  Timer? _trayTrimTimer;
+  Timer? _focusWatchdogTimer;
+  bool _focusWatchdogWarned = false;
+  bool? _lastWatchdogFocused;
+  bool? _lastWatchdogMinimized;
   Future<void> _trayOperation = Future<void>.value();
   Future<void> Function()? _disposeRuntimeResources;
 
@@ -50,7 +54,53 @@ class WindowLifecycleService with WindowListener, TrayListener {
     windowManager.addListener(this);
     trayManager.addListener(this);
     WindowRenderGate.instance.attach();
+    _startFocusWatchdog();
     await syncTrayIcon();
+  }
+
+  /// 原生 blur/focus 偶尔会漏（最大化后尤其明显），用真实前台窗口兜底。
+  /// 2 秒核对一次，焦点变化仍由 setWindowFocused 驱动 30 秒闲时计时。
+  void _startFocusWatchdog() {
+    _focusWatchdogTimer?.cancel();
+    log.window.info('legacy', '[focus] watchdog start');
+    _focusWatchdogTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      unawaited(_syncFocusFromSystem());
+    });
+  }
+
+  Future<void> _syncFocusFromSystem() async {
+    if (_isExiting) return;
+    final gate = WindowRenderGate.instance;
+    if (gate.trayHidden.value) return;
+    try {
+      final minimized = await windowManager.isMinimized();
+      if (minimized != _lastWatchdogMinimized) {
+        _lastWatchdogMinimized = minimized;
+        log.window.info('legacy', '[focus] watchdog minimized=$minimized');
+        // 最小化事件偶尔漏发，门闩会停在可见，窗口看不见还在满帧画。
+        // 看门狗以系统真实状态为准，进入/离开最小化都补一次门闩和隐藏清理。
+        gate.setWindowMinimized(minimized);
+        if (minimized) {
+          MemoryMonitorService.instance.trimWindowMinimized();
+        } else {
+          MemoryMonitorService.instance.stopHiddenTrim();
+        }
+      }
+      if (minimized) return;
+      final focused = await windowManager.isFocused();
+      if (focused != _lastWatchdogFocused) {
+        _lastWatchdogFocused = focused;
+        log.window.info('legacy', '[focus] watchdog focused=$focused');
+      }
+      if (_isExiting || gate.trayHidden.value) return;
+      gate.setWindowFocused(focused);
+    } catch (error) {
+      // 插件还没就绪或窗口正在销毁，下一轮再核对；只记第一次，避免刷屏。
+      if (!_focusWatchdogWarned) {
+        _focusWatchdogWarned = true;
+        log.window.warn('legacy', '[focus] watchdog failed: $error');
+      }
+    }
   }
 
   void markLibraryReady() {
@@ -169,6 +219,12 @@ class WindowLifecycleService with WindowListener, TrayListener {
       ),
       MenuItem(key: 'next', label: '下一曲', disabled: !hasSession),
       MenuItem.separator(),
+      // 必须是 checkbox 类型，Windows 原生菜单才会显示勾选标记
+      MenuItem.checkbox(
+        key: 'toggle_aggressive_memory_trim',
+        label: '省内存模式',
+        checked: AppSettings.instance.aggressiveMemoryTrim,
+      ),
       MenuItem(key: 'exit_app', label: '退出'),
       ],
     );
@@ -341,24 +397,6 @@ class WindowLifecycleService with WindowListener, TrayListener {
     }
   }
 
-  void _scheduleTrayTrim() {
-    _trayTrimTimer?.cancel();
-    _trayTrimTimer = Timer(const Duration(minutes: 2), () async {
-      _trayTrimTimer = null;
-      if (_isExiting) return;
-      // 清理前再确认窗口仍处于隐藏状态，避免用户已恢复窗口导致清理闪烁
-      if (await windowManager.isVisible()) return;
-      if (_isExiting) return;
-      MemoryMonitorService.instance.trimTrayHidden();
-      log.window.info('legacy', '[mem] tray-hidden - trimmed invisible caches');
-    });
-  }
-
-  void _cancelTrayTrim() {
-    _trayTrimTimer?.cancel();
-    _trayTrimTimer = null;
-  }
-
   Future<bool> _hideToTray() async {
     await AppSettings.instance.saveSettings();
     if (_isExiting ||
@@ -373,6 +411,7 @@ class WindowLifecycleService with WindowListener, TrayListener {
             WindowCloseBehavior.minimizeToTray) {
       return false;
     }
+    // 只隐藏并停绘制，播放和系统媒体心跳继续。
     await windowManager.hide();
     if (_isExiting ||
         AppSettings.instance.windowCloseBehavior !=
@@ -380,33 +419,58 @@ class WindowLifecycleService with WindowListener, TrayListener {
       return false;
     }
     WindowRenderGate.instance.setTrayHidden(true);
+    WindowFrameProbe.event('hideToTray');
     SleepBlocker.instance.setMainWindowVisible(false);
     PlayService.existingPlaybackService?.startSmtcKeepAlive();
     MemoryMonitorService.instance.trimTrayHidden();
-    _scheduleTrayTrim();
     _refreshDesktopLyricVisibility();
     return true;
   }
 
   Future<void> showWindow() async {
     if (_isExiting) return;
-    _cancelTrayTrim();
     MemoryMonitorService.instance.stopHiddenTrim();
-    WindowRenderGate.instance.enterForeground();
-    SleepBlocker.instance.setMainWindowVisible(true);
-    await WindowRenderGate.instance.waitForWarmup();
-    if (_isExiting) return;
+    final began = DateTime.now();
+    // 先让窗口回到屏幕上，再恢复绘制。藏太久后画面表面已经失效，提前画会得到白屏。
     await windowManager.show();
     if (_isExiting) return;
+    log.window.info(
+      'legacy',
+      '[restore] show visible +${DateTime.now().difference(began).inMilliseconds}ms',
+    );
     await windowManager.setSkipTaskbar(false);
     if (await windowManager.isMinimized()) {
       await windowManager.restore();
     }
+    if (_isExiting) return;
+    // 不只看标记：窗口此刻可能还没真的回到桌面上，show/restore 事件会再核对一次。
+    WindowRenderGate.instance.setWindowFocused(true);
+    WindowRenderGate.instance.resumeVisible();
+    MemoryMonitorService.instance.restoreForegroundImageCache();
+    SleepBlocker.instance.setMainWindowVisible(true);
+    WidgetsBinding.instance.scheduleFrame();
+    await WindowRenderGate.instance.waitForWarmup(
+      timeout: const Duration(milliseconds: 500),
+    );
+    log.window.info(
+      'legacy',
+      '[restore] show frame +${DateTime.now().difference(began).inMilliseconds}ms',
+    );
+    if (_isExiting) return;
+    if (WindowRenderGate.instance.shouldRender) {
+      WidgetsBinding.instance.scheduleFrame();
+    }
     await windowManager.focus();
+    log.window.info(
+      'legacy',
+      '[restore] show focused +${DateTime.now().difference(began).inMilliseconds}ms',
+    );
     PlayService.existingPlaybackService?.stopSmtcKeepAlive();
+    WindowFrameProbe.event('showWindow done');
     _refreshDesktopLyricVisibility();
   }
 
+  /// 主窗口显隐变化后刷新桌面歌词的跟随状态。
   void _refreshDesktopLyricVisibility() {
     if (_isExiting) return;
     try {
@@ -468,7 +532,8 @@ class WindowLifecycleService with WindowListener, TrayListener {
     WindowRenderGate.instance.detach();
     _bindRetryTimer?.cancel();
     _bindRetryTimer = null;
-    _cancelTrayTrim();
+    _focusWatchdogTimer?.cancel();
+    _focusWatchdogTimer = null;
     await _run(
       'trayManager.destroy',
       _trayOperation.then((_) => trayManager.destroy()),
@@ -496,10 +561,16 @@ class WindowLifecycleService with WindowListener, TrayListener {
 
   @override
   void onWindowFocus() {
-    if (WindowRenderGate.instance.shouldRender) {
-      WindowRenderGate.instance.enterForeground();
-    }
+    unawaited(_resumeIfWindowActuallyVisible());
     _refreshDesktopLyricVisibility();
+  }
+
+  /// window_manager 没有 show 回调，只把事件名原样抛给 onWindowEvent。
+  @override
+  void onWindowEvent(String eventName) {
+    if (eventName == 'show') {
+      unawaited(_reconcileWindowVisibility('show'));
+    }
   }
 
   @override
@@ -512,11 +583,75 @@ class WindowLifecycleService with WindowListener, TrayListener {
     _refreshDesktopLyricVisibility();
   }
 
+  /// 最小化时系统也会送焦点。先看窗口是不是真的在，避免绘制被立刻打开。
+  Future<void> _resumeIfWindowActuallyVisible() async {
+    try {
+      if (WindowRenderGate.instance.trayHidden.value) return;
+      final minimized = await windowManager.isMinimized();
+      if (WindowRenderGate.instance.trayHidden.value) return;
+      final visible = await windowManager.isVisible();
+      if (WindowRenderGate.instance.trayHidden.value) return;
+      if (minimized || !visible) {
+        log.window.info(
+          'legacy',
+          '[restore] focus skip minimized=$minimized visible=$visible',
+        );
+        return;
+      }
+      final gate = WindowRenderGate.instance;
+      // 只有从最小化/被挡住回来才预热；窗口一直可见时每次焦点变化都预热会白排帧。
+      final wasSuspended = !gate.framesEnabled.value || gate.backgroundIdle.value;
+      gate.setWindowFocused(true);
+      gate.resumeVisible();
+      if (wasSuspended) {
+        final began = DateTime.now();
+        unawaited(
+          MemoryMonitorService.instance.restoreForeground().then((_) {
+            log.window.info(
+              'legacy',
+              '[restore] warm source=focus '
+                  '+${DateTime.now().difference(began).inMilliseconds}ms',
+            );
+          }),
+        );
+      }
+    } catch (error, stackTrace) {
+      log.window.warn(
+        'legacy',
+        '[restore] 查询窗口可见性失败，跳过本次恢复判定: $error',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+
+  /// 系统恢复/显示事件之后按真实窗口状态复位门闩。
+  /// 事件可能早于窗口真正可见，所以以 isVisible/isMinimized 为准。
+  Future<void> _reconcileWindowVisibility(String source) async {
+    if (_isExiting) return;
+    try {
+      if (await windowManager.isMinimized()) return;
+      if (!await windowManager.isVisible()) return;
+      if (_isExiting) return;
+      WindowFrameProbe.event('visible:$source');
+      WindowRenderGate.instance.resumeVisible();
+      MemoryMonitorService.instance.stopHiddenTrim();
+      SleepBlocker.instance.setMainWindowVisible(true);
+      PlayService.existingPlaybackService?.stopSmtcKeepAlive();
+      _refreshDesktopLyricVisibility();
+    } catch (error, trace) {
+      log.window.warn(
+        'legacy',
+        'Reconciling window visibility failed: $error',
+        stackTrace: trace,
+      );
+    }
+  }
+
   @override
   void onWindowRestore() {
-    if (WindowRenderGate.instance.shouldRender) {
-      WindowRenderGate.instance.enterForeground();
-    }
+    // 等系统回调结束再核对。在回调里立刻画，会和还没恢复的窗口表面死锁。
+    Timer.run(() => unawaited(_reconcileWindowVisibility('restore')));
     _refreshDesktopLyricVisibility();
   }
 
@@ -577,6 +712,13 @@ class WindowLifecycleService with WindowListener, TrayListener {
         return;
       case 'next':
         PlayService.instance.playbackService.nextAudio();
+        return;
+      case 'toggle_aggressive_memory_trim':
+        final settings = AppSettings.instance;
+        final enabled = !settings.aggressiveMemoryTrim;
+        settings.aggressiveMemoryTrim = enabled;
+        menuItem.checked = enabled;
+        await settings.saveSettings();
         return;
       case 'exit_app':
         await exitApp();

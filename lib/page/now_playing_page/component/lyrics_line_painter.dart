@@ -1,4 +1,5 @@
 import 'dart:math' show cos, exp, max, pi, sin, sqrt;
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart'
     show Listenable, ValueListenable, visibleForTesting;
@@ -12,6 +13,8 @@ import 'package:pure_music/core/theme.dart';
 import 'package:pure_music/core/zh_converter.dart';
 import 'package:pure_music/lyric/lrc.dart';
 import 'package:pure_music/lyric/lyric.dart';
+import 'package:pure_music/core/perf_probe.dart';
+import 'package:pure_music/core/lyric_jitter_probe.dart';
 import 'package:pure_music/page/now_playing_page/component/lyric_painter_params.dart';
 import 'package:pure_music/page/now_playing_page/component/lyric_view_controls.dart';
 import 'package:pure_music/play_service/lyric_service.dart'
@@ -96,6 +99,9 @@ List<double> debugLyricCharYLifts = const [];
 
 @visibleForTesting
 double? debugLyricTranslationY;
+
+@visibleForTesting
+double? debugLyricSweepPx;
 
 double lyricExitLift(double lastLift, double floatProgress) {
   if (lastLift == 0) return 0;
@@ -200,7 +206,7 @@ bool lyricLineEffectsNeedFrame({
         nowMs: nowMs,
         wordStartMs: start,
         wordDurationSec: durationMs / 1000.0,
-        syllableCount: lyricSungUnitCount(word.content).clamp(1, 64),
+        syllableCount: max(1, lyricSungUnitCount(word.content)),
         softLift: lyricUsesSoftLift(word.content),
         liftPeak: liftPeak,
       )) {
@@ -248,16 +254,26 @@ bool lyricUsesSoftLift(String text) {
   return false;
 }
 
-double lyricDurationLiftSpring(double tSec, double wordDurationSec) {
+/// 参考 Flamingo 歌词引擎的软弹簧：m=0.9 / k=90 / c=15（ζ≈0.833）。
+/// 0.15s 过半、0.31s 到 90%、0.40s 到 98%，峰值速度约 8px/s（2px 幅度）；
+/// 原来的 120–280ms 临界阻尼快 4 倍，看起来像抽一下。
+double lyricLiftSpring(double tSec) {
   if (tSec <= 0) return 0;
-  final d = wordDurationSec < 0.001
-      ? 0.001
-      : (wordDurationSec > 3.0 ? 3.0 : wordDurationSec);
-  final w = 2 * pi / d;
-  final value = 1 - (1 + w * tSec) * exp(-w * tSec);
+  const mass = 0.9;
+  const stiffness = 90.0;
+  const damping = 15.0;
+  final omega0 = sqrt(stiffness / mass);
+  final zeta = damping / (2 * sqrt(stiffness * mass));
+  final omegaD = omega0 * sqrt(1 - zeta * zeta);
+  final decay = exp(-zeta * omega0 * tSec);
+  final cosPart = cos(omegaD * tSec);
+  final sinPart = sin(omegaD * tSec);
+  final value = 1 - decay * (cosPart + zeta * omega0 / omegaD * sinPart);
   return value >= 1 - lyricLiftSettleEpsilon ? 1.0 : value;
 }
 
+/// 汉字/假名用的软弹簧：m=1 / k=14 / c=7（ζ≈0.935）。
+/// 比拉丁的临界阻尼慢一档，唱到字后仍继续往上走，不会一抽到位。
 double lyricSoftLiftSpring(double tSec) {
   if (tSec <= 0) return 0;
   const stiffness = 14.0;
@@ -268,6 +284,17 @@ double lyricSoftLiftSpring(double tSec) {
   final decay = exp(-zeta * omega0 * tSec);
   final b = -zeta * omega0 / wd;
   final value = 1 + decay * (-cos(wd * tSec) + b * sin(wd * tSec));
+  return value >= 1 - lyricLiftSettleEpsilon ? 1.0 : value;
+}
+
+/// 按词时长错开的临界阻尼弹簧。
+double lyricDurationLiftSpring(double tSec, double wordDurationSec) {
+  if (tSec <= 0) return 0;
+  final d = wordDurationSec < 0.001
+      ? 0.001
+      : (wordDurationSec > 3.0 ? 3.0 : wordDurationSec);
+  final w = 2 * pi / d;
+  final value = 1 - (1 + w * tSec) * exp(-w * tSec);
   return value >= 1 - lyricLiftSettleEpsilon ? 1.0 : value;
 }
 
@@ -284,10 +311,9 @@ double lyricVerticalCharLiftPx({
   final n = syllableCount < 1 ? 1 : syllableCount;
   final d = wordDurationSec <= 0 ? 0.001 : wordDurationSec;
   final step = d / n * (softLift ? 0.8 : 0.4);
-  final tSec = (nowMs - wordStartMs) / 1000.0 - (syllableIndex + 1) * step;
-  final spring = softLift
-      ? lyricSoftLiftSpring(tSec)
-      : lyricDurationLiftSpring(tSec, d);
+  // 每个单位从自己那一拍开始升，不再等上一拍走完。
+  final tSec = (nowMs - wordStartMs) / 1000.0 - syllableIndex * step;
+  final spring = lyricLiftSpring(tSec);
   return -spring * liftPeak;
 }
 
@@ -299,14 +325,13 @@ double lyricCosineLiftPx({
   required double lineEndX,
   required double fontSize,
   required double liftPeak,
-  double? lineLeft,
 }) {
   final windowPx = lyricLiftWindowFonts * fontSize;
   final lead = windowPx / 2;
-  // 行首没有窗口前的那段距离。不把起点夹到行左边，第一个字会从曲线最陡处弹起。
-  final rampStart = lineLeft == null
-      ? charCenter - lead
-      : (lineLeft > charCenter - lead ? lineLeft : charCenter - lead);
+  // 每个字按自己的窗口走。原先把 ramp 起点夹到行左边，行首前 1.5 个字
+  // 会被夹成同一相位，第一个字和后面的字一起抬，看着不像余弦；行首的
+  // 首个字在自己的窗口里从 0 起，最多多抬半幅。
+  final rampStart = charCenter - lead;
   final u = 1 - (cursorX - rampStart) / windowPx;
   final remaining = lineEndX - cursorX;
   final q = remaining < windowPx / 2
@@ -322,6 +347,7 @@ double lyricCosineLiftPx({
   return -(factor * maxLift);
 }
 
+/// 唱标位置的逐帧跟随：正常播放时限制每帧位移，跳转/恢复时直接对齐。
 @visibleForTesting
 double lyricFollowLiftCursor({
   required double target,
@@ -597,8 +623,9 @@ class _CharInfo {
   final double y;
   final double width;
   double yLift;
-  final double charProgress;
-  final double wordProgress;
+  // 进度每帧重算，字位排版可跨帧复用
+  double charProgress;
+  double wordProgress;
   double effectProgress;
   final int wordIndex;
   final int wordCharIndex;
@@ -628,22 +655,149 @@ class _LineGroup {
 
 class _WordPaintInfo {
   final List<_CharInfo> chars;
-  final String text;
   bool hasLift;
-  final double wordProgress;
   final double wordDurationSec;
 
   _WordPaintInfo({
     required this.chars,
-    required this.text,
     required this.hasLift,
-    required this.wordProgress,
     required this.wordDurationSec,
   });
 
+  double get wordProgress => chars.first.wordProgress;
   int get length => chars.length;
   _CharInfo get first => chars.first;
   _CharInfo get last => chars.last;
+}
+
+class _GlyphEntry {
+  final String char;
+  final TextStyle style;
+  final TextPainter painter;
+  final int? styleKey;
+
+  _GlyphEntry(this.char, this.style, this.painter, {this.styleKey});
+}
+
+/// 一条翻译/罗马音的已排版段落，用于避免每帧重新 layout。
+class _SubPaintEntry {
+  final String text;
+  final TextStyle style;
+  final TextAlign textAlign;
+  final double maxWidth;
+  final TextPainter painter;
+
+  _SubPaintEntry(
+    this.text,
+    this.style,
+    this.textAlign,
+    this.maxWidth,
+    this.painter,
+  );
+}
+
+/// 发光字样式：Paint 与 TextStyle 成对缓存，Paint 创建后不再改色。
+class _GlowStyleEntry {
+  final Paint paint;
+  final TextStyle style;
+  final int styleKey;
+
+  _GlowStyleEntry(this.paint, this.style, this.styleKey);
+}
+
+/// 放大中的字：先按高倍栅格化，再整体缩放绘制。
+/// 直接 canvas.scale 画字时 Skia 每帧按新尺寸重新栅格化，边缘会以 0.3–0.9px
+/// 的台阶跳（32px 字、600ms 动画实测 24 次），看起来就是抖。
+class _ScaledGlyphEntry {
+  final String char;
+  final TextStyle style;
+  final ui.Image image;
+  final double logicalWidth;
+  final double logicalHeight;
+
+  _ScaledGlyphEntry(
+    this.char,
+    this.style,
+    this.image,
+    this.logicalWidth,
+    this.logicalHeight,
+  );
+}
+
+/// 与播放进度无关的字位排版结果
+class _LineCharLayout {
+  final List<_CharInfo> chars;
+  final List<_LineGroup> groups;
+  final List<List<_WordPaintInfo>> words;
+  final Map<int, int> wordPlacedCounts;
+  final double endY;
+  final List<int> wordTotalChars;
+
+  _LineCharLayout(
+    this.chars,
+    this.groups,
+    this.words,
+    this.wordPlacedCounts,
+    this.endY,
+    this.wordTotalChars,
+  );
+}
+
+class _LineLayoutKey {
+  final LyricLine line;
+  final double width;
+  final LyricRenderConfig config;
+  final String? fontFamily;
+  final String? agent;
+  final ZhConversionMode zhMode;
+  final bool balancedWrap;
+  final bool isMainLine;
+  final bool hasTranslation;
+  final bool hasRoman;
+  final int _hash;
+
+  _LineLayoutKey({
+    required this.line,
+    required this.width,
+    required this.config,
+    required this.fontFamily,
+    required this.agent,
+    required this.zhMode,
+    required this.balancedWrap,
+    required this.isMainLine,
+    required this.hasTranslation,
+    required this.hasRoman,
+  }) : _hash = Object.hash(
+         line,
+         width,
+         config,
+         fontFamily,
+         agent,
+         zhMode,
+         balancedWrap,
+         isMainLine,
+         hasTranslation,
+         hasRoman,
+       );
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is _LineLayoutKey &&
+        identical(other.line, line) &&
+        other.width == width &&
+        other.config == config &&
+        other.fontFamily == fontFamily &&
+        other.agent == agent &&
+        other.zhMode == zhMode &&
+        other.balancedWrap == balancedWrap &&
+        other.isMainLine == isMainLine &&
+        other.hasTranslation == hasTranslation &&
+        other.hasRoman == hasRoman;
+  }
+
+  @override
+  int get hashCode => _hash;
 }
 
 bool _isZeroWidth(String ch) {
@@ -768,6 +922,300 @@ void layoutTimedWordChars({
   }
 }
 
+/// 行首禁则：不能出现在行首的字符
+const _noLineStartChars =
+    '，。、！？；：,.!?;:）)］]｝}」』】》〉…—～·'
+    'ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮーんン'
+    '々〻ゝゞヽヾ的';
+
+/// 行尾禁则：不能出现在行尾的字符
+const _noLineEndChars =
+    '（(［[｛{「『【《〈'
+    'ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮー';
+
+bool _isSpaceChar(String char) => char == ' ' || char == '\u3000';
+
+/// 假名：日文断行时尽量避免把假名留在行首，优先在汉字前断
+bool _isKanaChar(String char) {
+  final code = char.runes.first;
+  return (code >= 0x3041 && code <= 0x309F) ||
+      (code >= 0x30A1 && code <= 0x30FF);
+}
+
+bool _isHiraganaChar(String char) {
+  final code = char.runes.first;
+  return code >= 0x3041 && code <= 0x309F;
+}
+
+bool _isKatakanaChar(String char) {
+  final code = char.runes.first;
+  return code >= 0x30A1 && code <= 0x30FF;
+}
+
+/// 助词：断在助词前后比断在词中间自然
+bool _isParticleChar(String char) => 'のをにがはでともへやかねよなさ'.contains(char);
+
+/// 汉字：两个汉字之间断开会拆散熟语
+bool _isKanjiChar(String char) {
+  final code = char.runes.first;
+  return (code >= 0x4E00 && code <= 0x9FFF) ||
+      (code >= 0x3400 && code <= 0x4DBF);
+}
+
+/// 标点后断行更自然
+bool _isBreakAfterPunct(String char) => '、。，．！？；：…‥,;:!?'.contains(char);
+
+/// 中文里必须跟后面的词连在一起的虚词，断在其后会拆开词
+const _cjkLeadingChars = '很太更最不没别被把让给在从向对和与跟为就才都也还又再只正刚已将会能要想敢肯是有';
+
+/// 中文里必须跟前面的词连在一起的虚词，断在其前会拆开词
+const _cjkTrailingChars = '的了着过们么吗呢吧啊呀哦';
+
+/// 断点前是 1~2 个假名、更往前是汉字时多半是送假名，拆开会断词
+bool _isOkuriganaBreakBefore(List<String> chars, int index) {
+  if (index <= 0 || index >= chars.length) return false;
+  final prev = chars[index - 1];
+  if (!_isKanaChar(prev)) return false;
+  var i = index - 1;
+  var run = 0;
+  while (i >= 0 && _isKanaChar(chars[i])) {
+    run++;
+    i--;
+  }
+  // 单个助词跟在汉字后是正常断点，如「何が / できる」
+  if (run == 1 && _isParticleChar(prev)) return false;
+  if (run > 2) return false;
+  return i >= 0 && _isKanjiChar(chars[i]);
+}
+
+class _MeasuredWord {
+  final List<String> chars;
+  final List<double> widths;
+  final double width;
+  final double durationSec;
+
+  const _MeasuredWord({
+    required this.chars,
+    required this.widths,
+    required this.width,
+    required this.durationSec,
+  });
+
+  const _MeasuredWord.empty()
+    : chars = const [],
+      widths = const [],
+      width = 0.0,
+      durationSec = 0.0;
+}
+
+/// 按断行单元做动态规划，让多行歌词各行宽度尽量接近
+/// 返回每行起始字符的全局下标；单行或无法平衡时返回 null，保持原有贪心排版
+@visibleForTesting
+Set<int>? balancedLyricBreaks({
+  required List<List<String>> words,
+  required List<List<double>> widths,
+  required double maxWidth,
+  required double wordGap,
+}) {
+  final limit = maxWidth - 1.0;
+  final unitWidths = <double>[];
+  final unitTrail = <double>[];
+  final unitStarts = <int>[];
+  final unitFirst = <String>[];
+  final unitLast = <String>[];
+  final unitWordStart = <bool>[];
+  final unitWordWidth = <double>[];
+  final unitTokenStart = <bool>[];
+
+  var globalIndex = 0;
+  var hasWord = false;
+  final flatChars = <String>[];
+  for (var wi = 0; wi < words.length; wi++) {
+    final chars = words[wi];
+    final charWidths = widths[wi];
+    if (chars.isEmpty) continue;
+    flatChars.addAll(chars);
+    if (hasWord) {
+      // 词间空隙计入前一个词的词尾，断行时不计入行宽
+      final last = unitWidths.length - 1;
+      unitWidths[last] += wordGap;
+      unitTrail[last] += wordGap;
+    }
+    hasWord = true;
+    var wordWidth = 0.0;
+    for (final w in charWidths) {
+      wordWidth += w;
+    }
+    var isWordStart = true;
+    var i = 0;
+    while (i < chars.length) {
+      final start = i;
+      final isToken = _isWrapTokenChar(chars[i]);
+      if (isToken) {
+        while (i < chars.length && _isWrapTokenChar(chars[i])) {
+          i++;
+        }
+        while (i < chars.length && !_isWrapTokenChar(chars[i])) {
+          i++;
+        }
+      } else {
+        while (i < chars.length && !_isWrapTokenChar(chars[i])) {
+          i++;
+        }
+      }
+      var unitWidth = 0.0;
+      for (var k = start; k < i; k++) {
+        unitWidth += charWidths[k];
+      }
+      // 词尾空格不计入行宽
+      var trailWidth = 0.0;
+      if (isToken) {
+        var trailStart = i;
+        while (trailStart > start && !_isWrapTokenChar(chars[trailStart - 1])) {
+          trailStart--;
+        }
+        for (var k = trailStart; k < i; k++) {
+          trailWidth += charWidths[k];
+        }
+      }
+      if (unitWidth - trailWidth > limit && i - start > 1) {
+        for (var k = start; k < i; k++) {
+          unitWidths.add(charWidths[k]);
+          unitTrail.add(0.0);
+          unitStarts.add(globalIndex + k);
+          unitFirst.add(chars[k]);
+          unitLast.add(chars[k]);
+          unitWordStart.add(isWordStart && k == start);
+          unitWordWidth.add(wordWidth);
+          unitTokenStart.add(k == start);
+        }
+      } else {
+        unitWidths.add(unitWidth);
+        unitTrail.add(trailWidth);
+        unitStarts.add(globalIndex + start);
+        unitFirst.add(chars[start]);
+        unitLast.add(chars[i - 1]);
+        unitWordStart.add(isWordStart);
+        unitWordWidth.add(wordWidth);
+        unitTokenStart.add(true);
+      }
+      isWordStart = false;
+    }
+    globalIndex += chars.length;
+  }
+
+  final n = unitWidths.length;
+  if (n < 2) return null;
+
+  final canBreak = List<bool>.filled(n, true);
+  final breakCost = List<double>.filled(n, 0.0);
+  final particlePenalty = maxWidth * maxWidth * 0.08;
+  final kanaPenalty = maxWidth * maxWidth * 0.10;
+  final okuriganaPenalty = maxWidth * maxWidth * 0.18;
+  final kanjiPenalty = maxWidth * maxWidth * 0.08;
+  final cjkWordPenalty = maxWidth * maxWidth * 0.12;
+  final spaceBonus = maxWidth * maxWidth * 0.03;
+  final punctBonus = maxWidth * maxWidth * 0.03;
+  final scriptBonus = maxWidth * maxWidth * 0.05;
+  final inTokenPenalty = maxWidth * maxWidth * 0.06;
+  // 没有假名的行（中文等）用虚词规则，避免拆开「的就」「都写」这类组合
+  final cjkOnly = !flatChars.any(_isKanaChar);
+  for (var u = 1; u < n; u++) {
+    final first = unitFirst[u];
+    final prevLast = unitLast[u - 1];
+    canBreak[u] =
+        !_isSpaceChar(first) &&
+        !_noLineStartChars.contains(first) &&
+        !_noLineEndChars.contains(prevLast);
+    if (!unitTokenStart[u]) {
+      breakCost[u] += inTokenPenalty;
+    }
+    if (_isSpaceChar(prevLast)) {
+      breakCost[u] -= spaceBonus;
+    } else if (_isBreakAfterPunct(prevLast)) {
+      breakCost[u] -= punctBonus;
+    } else if (cjkOnly &&
+        (_cjkTrailingChars.contains(first) ||
+            _cjkLeadingChars.contains(prevLast))) {
+      breakCost[u] += cjkWordPenalty;
+    } else if (_isKanaChar(first) && _isParticleChar(first)) {
+      breakCost[u] += particlePenalty;
+    } else if ((_isHiraganaChar(prevLast) && _isKatakanaChar(first)) ||
+        (_isKatakanaChar(prevLast) && _isHiraganaChar(first))) {
+      // 平假名与片假名交界是自然断点
+      breakCost[u] -= scriptBonus;
+    } else if (_isKanaChar(first)) {
+      if (!unitTokenStart[u] &&
+          _isOkuriganaBreakBefore(flatChars, unitStarts[u])) {
+        breakCost[u] += okuriganaPenalty;
+      } else if (_isKanjiChar(prevLast)) {
+        breakCost[u] += okuriganaPenalty;
+      } else {
+        breakCost[u] += kanaPenalty;
+      }
+    } else if (_isKanjiChar(prevLast) && _isKanjiChar(first)) {
+      breakCost[u] += kanjiPenalty;
+    }
+  }
+
+  var lineCount = 1;
+  var lineWidth = 0.0;
+  for (var u = 0; u < n; u++) {
+    if (lineWidth > 0) {
+      final visual = lineWidth - unitTrail[u - 1];
+      final wordFits = !unitWordStart[u] || visual + unitWordWidth[u] <= limit;
+      final unitFits =
+          visual + unitWidths[u] - (u == n - 1 ? unitTrail[u] : 0.0) <= limit;
+      if (!wordFits || !unitFits) {
+        lineCount++;
+        lineWidth = 0.0;
+      }
+    }
+    lineWidth += unitWidths[u];
+  }
+  if (lineCount <= 1) return null;
+
+  final prefix = List<double>.filled(n + 1, 0.0);
+  for (var u = 0; u < n; u++) {
+    prefix[u + 1] = prefix[u] + unitWidths[u];
+  }
+
+  const inf = double.infinity;
+  final cost = List.generate(
+    lineCount + 1,
+    (_) => List<double>.filled(n + 1, inf),
+  );
+  final from = List.generate(lineCount + 1, (_) => List<int>.filled(n + 1, -1));
+  cost[0][0] = 0.0;
+  for (var line = 1; line <= lineCount; line++) {
+    for (var end = line; end <= n; end++) {
+      for (var start = line - 1; start < end; start++) {
+        final prev = cost[line - 1][start];
+        if (prev == inf) continue;
+        if (start > 0 && !canBreak[start]) continue;
+        final width = prefix[end] - prefix[start] - unitTrail[end - 1];
+        if (width > limit) continue;
+        final slack = maxWidth - width;
+        final next = prev + slack * slack + breakCost[start];
+        if (next < cost[line][end]) {
+          cost[line][end] = next;
+          from[line][end] = start;
+        }
+      }
+    }
+  }
+  if (from[lineCount][n] < 0) return null;
+
+  final breaks = <int>{};
+  var end = n;
+  for (var line = lineCount; line > 1; line--) {
+    final start = from[line][end];
+    breaks.add(unitStarts[start]);
+    end = start;
+  }
+  return breaks;
+}
+
 class LyricsLinePainter extends CustomPainter {
   final LyricPainterParams params;
   final ColorScheme scheme;
@@ -780,7 +1228,9 @@ class LyricsLinePainter extends CustomPainter {
       params.currentTimeListenable;
   ValueListenable<double>? get backgroundVocalVisibilityListenable =>
       params.backgroundVocalVisibilityListenable;
-  double get blurSigma => params.blurSigmaListenable?.value ?? params.blurSigma;
+  double get blurSigma => PerfLayers.blur
+      ? (params.blurSigmaListenable?.value ?? params.blurSigma)
+      : 0;
   LyricRenderConfig get config => params.config;
   bool get isMainLine => params.isMainLine;
   bool get isHighlightActive => params.isHighlightActive;
@@ -790,7 +1240,9 @@ class LyricsLinePainter extends CustomPainter {
   bool get useMaterialYouColor => params.useMaterialYouColor;
   String? get fontFamily => params.fontFamily;
   String? get agent => params.agent;
-  double get opacity => params.opacity;
+  double get opacity => params.opacityListenable?.value ?? params.opacity;
+  bool get opacityAnimating =>
+      params.opacityAnimatingListenable?.value ?? params.opacityAnimating;
   double? get highlightDeadlineMs => params.highlightDeadlineMs;
   Duration get lineMedianWordDuration => params.lineMedianWordDuration;
   ValueListenable<double>? get liftDecayListenable =>
@@ -812,11 +1264,54 @@ class LyricsLinePainter extends CustomPainter {
   static int _poolHitCount = 0;
   static int _poolMissCount = 0;
   static final _measureCache = <String, double>{};
+  // 翻译/罗马音排版缓存：同一行每帧都重排一次太古贵，文本+样式+宽度不变就复用
+  static final _subPaintCache = <int, _SubPaintEntry>{};
+  static const _maxSubPaintCacheSize = 64;
   static const _maxMeasureCacheSize = 500;
   static final _blurFilterCache = <double, MaskFilter>{};
   static const _maxBlurFilterCacheSize = 24;
   static final _blurPaintCache = <int, Paint>{};
   static const _maxBlurPaintCacheSize = 64;
+  // 逐字字形缓存：段落排版一次，之后每帧只 paint
+  static final _glyphCache = <int, _GlyphEntry>{};
+  static const _maxGlyphCacheSize = 128;
+  // 发光字缓存：按（字, 基础样式签名, sigma 档, 量化 alpha 档, 颜色）命中，
+  // 避免每帧两次 TextSpan + layout。
+  static final _glowGlyphCache = <int, _GlyphEntry>{};
+  static const _maxGlowGlyphCacheSize = 1024;
+  static final _glowStyleCache = <int, _GlowStyleEntry>{};
+  static const _maxGlowStyleCacheSize = 512;
+  static const _glowAlphaSteps = 32;
+  // 放大字的位图缓存：栅格化一次，缩放时只采样
+  static final _scaledGlyphCache = <int, _ScaledGlyphEntry>{};
+  static const _maxScaledGlyphCacheSize = 96;
+  static const _scaledGlyphRaster = 2.5;
+  static final _scaledGlyphPaint = Paint()
+    ..filterQuality = FilterQuality.medium;
+  // 缩放轴心用的真实基线（段落顶部到基线），按字体/字号/行高缓存
+  static final _baselineCache = <int, double>{};
+  static const _maxBaselineCacheSize = 16;
+  static int _glyphLayoutCount = 0;
+  static int _glyphHitCount = 0;
+  // 同一 TextStyle 对象在一帧内被所有字复用，签名只算一次
+  TextStyle? _signatureStyle;
+  int _signatureHash = 0;
+
+  /// 实际执行的逐字 layout 次数（测试用）
+  static int get debugGlyphLayoutCount => _glyphLayoutCount;
+  static int get debugGlyphHitCount => _glyphHitCount;
+  static void resetDebugGlyphCounters() {
+    _glyphLayoutCount = 0;
+    _glyphHitCount = 0;
+  }
+
+  // 字位排版缓存：与进度无关，切歌/换宽度/换配置时才重建
+  static final _layoutCache = <_LineLayoutKey, _LineCharLayout>{};
+  static const _maxLayoutCacheSize = 16;
+  static int _layoutBuildCount = 0;
+
+  /// 实际重建字位排版的次数（测试用）
+  static int get debugCharLayoutBuildCount => _layoutBuildCount;
 
   LyricsLinePainter({
     required this.params,
@@ -829,30 +1324,51 @@ class LyricsLinePainter extends CustomPainter {
            params.liftDecayListenable,
            params.liftGateListenable,
            params.blurSigmaListenable,
+           params.opacityListenable,
+           params.opacityAnimatingListenable,
+           params.translationRevealListenable,
+           params.romanRevealListenable,
          ]),
        );
 
   double get _effectiveCurrentTimeMs =>
       currentTimeListenable?.value ?? currentTimeMs;
 
-  // 每一视觉行单独追上自己的唱标。折行后的字横坐标又从左边开始，不能共用上一行的唱标。
-  double _followLiftCursor(
-    double target,
-    double fontSize, {
-    required double originX,
-    required int row,
-  }) {
-    final cache = liftCache;
-    if (cache == null) return target;
-    final prev = cache.rowCursors[row] ?? originX;
-    final next = lyricFollowLiftCursor(
-      target: target,
-      previous: prev,
-      fontSize: fontSize,
-      restoreFromPlayback: cache.restoreCursorFromPlayback,
-    );
-    cache.rowCursors[row] = next;
-    return next;
+  double get _translationRevealFactor =>
+      (params.translationRevealListenable?.value ?? params.translationReveal)
+          .clamp(0.0, 1.0);
+
+  double get _romanRevealFactor =>
+      (params.romanRevealListenable?.value ?? params.romanReveal).clamp(
+        0.0,
+        1.0,
+      );
+
+  double _trackRevealFactor(LyricLineTrack track) {
+    return switch (track) {
+      LyricLineTrack.translation => _translationRevealFactor,
+      LyricLineTrack.romanization => _romanRevealFactor,
+      LyricLineTrack.original => 1.0,
+    };
+  }
+
+  Color _trackPaintColor(Color color, LyricLineTrack track) {
+    final reveal = _trackRevealFactor(track);
+    if (reveal >= 0.999) return color;
+    return color.withValues(alpha: color.a * reveal);
+  }
+
+  double get _featherPx {
+    if (!config.durationFeather) return 32.0;
+    final lyricLine = line;
+    if (lyricLine is! SyncLyricLine) return 32.0;
+    var maxDurationMs = 0;
+    for (final word in lyricLine.words) {
+      final durationMs = word.length.inMilliseconds;
+      if (durationMs > maxDurationMs) maxDurationMs = durationMs;
+    }
+    if (maxDurationMs <= 0) return 32.0;
+    return (maxDurationMs / 25.0).clamp(8.0, 42.0);
   }
 
   double get _opacityFactor => opacity.clamp(0.0, 1.0).toDouble();
@@ -923,27 +1439,9 @@ class LyricsLinePainter extends CustomPainter {
       foreground: foreground,
       fontWeight: fontWeight,
       letterSpacing: letterSpacing,
-      shadows: shadows,
+      shadows: PerfLayers.shadow ? shadows : null,
       height: height,
       fontVariations: lyricWeightVariations(family, fontWeight.value),
-    );
-  }
-
-  TextStyle _copyTextStyleWithForeground(
-    TextStyle base,
-    Paint foreground, {
-    List<Shadow>? shadows,
-  }) {
-    return TextStyle(
-      fontFamily: base.fontFamily,
-      fontFamilyFallback: base.fontFamilyFallback,
-      fontSize: base.fontSize,
-      foreground: foreground,
-      fontWeight: base.fontWeight,
-      letterSpacing: base.letterSpacing,
-      shadows: shadows ?? base.shadows,
-      height: base.height,
-      fontVariations: base.fontVariations,
     );
   }
 
@@ -951,7 +1449,7 @@ class LyricsLinePainter extends CustomPainter {
     return style.color ?? style.foreground?.color ?? fallback;
   }
 
-  /// 清空对象池（歌曲切换时调用）
+  /// 清空对象池（歌曲切换、换字体/主题/字号时调用）
   static void clearPool() {
     for (final tp in _textPainterPool) {
       tp.dispose();
@@ -962,6 +1460,26 @@ class LyricsLinePainter extends CustomPainter {
     _measureCache.clear();
     _blurFilterCache.clear();
     _blurPaintCache.clear();
+    for (final entry in _glyphCache.values) {
+      entry.painter.dispose();
+    }
+    _glyphCache.clear();
+    for (final entry in _glowGlyphCache.values) {
+      entry.painter.dispose();
+    }
+    _glowGlyphCache.clear();
+    _glowStyleCache.clear();
+    for (final entry in _subPaintCache.values) {
+      entry.painter.dispose();
+    }
+    _subPaintCache.clear();
+    for (final entry in _scaledGlyphCache.values) {
+      entry.image.dispose();
+    }
+    _scaledGlyphCache.clear();
+    _baselineCache.clear();
+    _layoutCache.clear();
+    _layoutBuildCount = 0;
   }
 
   /// 压缩对象池（主动瘦身，保留最少必要对象）
@@ -977,6 +1495,85 @@ class LyricsLinePainter extends CustomPainter {
     while (_blurPaintCache.length > 16) {
       _blurPaintCache.remove(_blurPaintCache.keys.first);
     }
+    while (_glyphCache.length > 32) {
+      _glyphCache.remove(_glyphCache.keys.first)!.painter.dispose();
+    }
+    while (_glowGlyphCache.length > 512) {
+      _glowGlyphCache.remove(_glowGlyphCache.keys.first)!.painter.dispose();
+    }
+    // 不清 _glowStyleCache：样式对象一旦被清，字形缓存里同一 styleKey 的
+    // 旧条目会因为 Paint 不是同一个实例而全部失效，下一帧整行重排。
+    while (_subPaintCache.length > 16) {
+      _subPaintCache.remove(_subPaintCache.keys.first)!.painter.dispose();
+    }
+    while (_scaledGlyphCache.length > 24) {
+      _scaledGlyphCache.remove(_scaledGlyphCache.keys.first)!.image.dispose();
+    }
+    while (_layoutCache.length > 4) {
+      _layoutCache.remove(_layoutCache.keys.first);
+    }
+  }
+
+  // 只有颜色固定的字形能缓存；渐变扫光和发光用的是会变的 Paint
+  static bool _glyphStyleCacheable(TextStyle style) {
+    final foreground = style.foreground;
+    if (foreground == null) return true;
+    return foreground.shader == null &&
+        foreground.blendMode == BlendMode.srcOver;
+  }
+
+  // 影响字形与颜色的字段都进签名；命中后还要用 TextStyle == 复核，防碰撞
+  int _styleSignature(TextStyle style) {
+    if (identical(style, _signatureStyle)) return _signatureHash;
+    var hash = Object.hash(
+      style.fontFamily,
+      style.fontSize,
+      style.fontWeight,
+      style.letterSpacing,
+      style.wordSpacing,
+      style.height,
+      style.textBaseline,
+      style.color,
+      style.decoration,
+      style.background?.color,
+      style.fontFeatures?.length,
+    );
+    final fallback = style.fontFamilyFallback;
+    if (fallback != null) {
+      for (final family in fallback) {
+        hash = Object.hash(hash, family);
+      }
+    }
+    final variations = style.fontVariations;
+    if (variations != null) {
+      for (final variation in variations) {
+        hash = Object.hash(hash, variation.axis, variation.value);
+      }
+    }
+    final shadows = style.shadows;
+    if (shadows != null) {
+      for (final shadow in shadows) {
+        hash = Object.hash(
+          hash,
+          shadow.color,
+          shadow.offset,
+          shadow.blurRadius,
+        );
+      }
+    }
+    final foreground = style.foreground;
+    if (foreground != null) {
+      // MaskFilter 没有公开的 sigma，用 Paint 身份区分模糊档位
+      hash = Object.hash(
+        hash,
+        identityHashCode(foreground),
+        foreground.color,
+        foreground.blendMode,
+      );
+    }
+    _signatureStyle = style;
+    _signatureHash = hash;
+    return hash;
   }
 
   void _paintStableGlyph({
@@ -986,9 +1583,202 @@ class LyricsLinePainter extends CustomPainter {
     required TextStyle style,
     required Offset offset,
   }) {
-    tp.text = TextSpan(text: char, style: style);
-    tp.layout();
-    tp.paint(canvas, offset);
+    // 淡入淡出时颜色每帧都在变，进缓存只会抖动
+    if (opacityAnimating || !_glyphStyleCacheable(style)) {
+      tp.text = TextSpan(text: char, style: style);
+      tp.layout();
+      _glyphLayoutCount++;
+      tp.paint(canvas, offset);
+      return;
+    }
+    final key = Object.hash(char, _styleSignature(style));
+    final entry = _glyphCache[key];
+    if (entry != null && entry.char == char && entry.style == style) {
+      _glyphCache.remove(key);
+      _glyphCache[key] = entry;
+      _glyphHitCount++;
+      entry.painter.paint(canvas, offset);
+      return;
+    }
+    final painter =
+        entry?.painter ?? TextPainter(textDirection: TextDirection.ltr);
+    painter.text = TextSpan(text: char, style: style);
+    painter.layout();
+    _glyphLayoutCount++;
+    painter.paint(canvas, offset);
+    _glyphCache[key] = _GlyphEntry(char, style, painter);
+    if (_glyphCache.length > _maxGlyphCacheSize) {
+      final oldest = _glyphCache.keys.first;
+      final removed = _glyphCache.remove(oldest);
+      if (removed != null && !identical(removed.painter, painter)) {
+        removed.painter.dispose();
+      }
+    }
+  }
+
+  /// 取发光字用的 Paint + TextStyle。alpha 量化到 1/32 档，档内复用同一份，
+  /// Paint 创建后不再改色（否则后续帧的字符会把这份颜色改掉）。
+  _GlowStyleEntry _glowStyleEntry({
+    required TextStyle base,
+    required int baseSignature,
+    required double sigma,
+    required Color color,
+    required double alpha,
+  }) {
+    final alphaStep = (alpha * _glowAlphaSteps).round().clamp(
+      1,
+      _glowAlphaSteps,
+    );
+    final sigmaKey = (sigma * 100).round();
+    final styleKey = Object.hash(
+      baseSignature,
+      sigmaKey,
+      alphaStep,
+      color.toARGB32(),
+    );
+    final cached = _glowStyleCache[styleKey];
+    if (cached != null) {
+      _glowStyleCache.remove(styleKey);
+      _glowStyleCache[styleKey] = cached;
+      return cached;
+    }
+    final paint = Paint()
+      ..maskFilter = _blurFilter(sigma)
+      ..blendMode = BlendMode.screen
+      ..color = color.withValues(alpha: alphaStep / _glowAlphaSteps);
+    final style = base.copyWith(color: null, foreground: paint, shadows: null);
+    final entry = _GlowStyleEntry(paint, style, styleKey);
+    if (_glowStyleCache.length >= _maxGlowStyleCacheSize) {
+      _glowStyleCache.remove(_glowStyleCache.keys.first);
+    }
+    _glowStyleCache[styleKey] = entry;
+    return entry;
+  }
+
+  void _paintGlowGlyph({
+    required Canvas canvas,
+    required String char,
+    required _GlowStyleEntry glow,
+    required Offset offset,
+  }) {
+    final key = Object.hash(char, glow.styleKey);
+    final cached = _glowGlyphCache[key];
+    if (cached != null && cached.styleKey == glow.styleKey) {
+      _glowGlyphCache.remove(key);
+      _glowGlyphCache[key] = cached;
+      cached.painter.paint(canvas, offset);
+      return;
+    }
+    final painter =
+        cached?.painter ?? TextPainter(textDirection: TextDirection.ltr);
+    painter.text = TextSpan(text: char, style: glow.style);
+    painter.layout();
+    _glyphLayoutCount++;
+    painter.paint(canvas, offset);
+    _glowGlyphCache[key] = _GlyphEntry(
+      char,
+      glow.style,
+      painter,
+      styleKey: glow.styleKey,
+    );
+    if (_glowGlyphCache.length > _maxGlowGlyphCacheSize) {
+      final removed = _glowGlyphCache.remove(_glowGlyphCache.keys.first);
+      if (removed != null && !identical(removed.painter, painter)) {
+        removed.painter.dispose();
+      }
+    }
+  }
+
+  /// 段落顶部到基线的距离。缩放轴心必须用它，不能用 lineHeight：
+  /// 行高 1.2 时基线在 0.94em 左右，用 lineHeight 当轴心会让字放大时
+  /// 额外上浮约 2px（32px 字），回缩时再落回来，观感就是浮/抖。
+  double _glyphBaseline(TextStyle style) {
+    final key = Object.hash(
+      style.fontFamily,
+      style.fontSize,
+      style.fontWeight,
+      style.height,
+      style.fontVariations?.length,
+    );
+    final cached = _baselineCache[key];
+    if (cached != null) return cached;
+    final tp = TextPainter(
+      text: TextSpan(text: '国', style: style),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout();
+    final baseline = tp.computeDistanceToActualBaseline(
+      TextBaseline.alphabetic,
+    );
+    tp.dispose();
+    if (_baselineCache.length >= _maxBaselineCacheSize) {
+      _baselineCache.remove(_baselineCache.keys.first);
+    }
+    _baselineCache[key] = baseline;
+    return baseline;
+  }
+
+  /// 放大中的字走位图：栅格化一次，之后每帧只做连续采样。
+  /// 比 canvas.scale 直接画字的边缘抖动小一个量级（0.4px → 0.11px）。
+  void _paintScaledGlyph({
+    required Canvas canvas,
+    required String char,
+    required TextStyle style,
+    required Offset offset,
+  }) {
+    final key = Object.hash(char, _styleSignature(style));
+    var entry = _scaledGlyphCache[key];
+    if (entry == null || entry.char != char || entry.style != style) {
+      final painter = TextPainter(
+        text: TextSpan(text: char, style: style),
+        textDirection: TextDirection.ltr,
+        maxLines: 1,
+      )..layout();
+      final image = _rasterizeGlyph(painter);
+      painter.dispose();
+      entry = _ScaledGlyphEntry(
+        char,
+        style,
+        image,
+        image.width / _scaledGlyphRaster,
+        image.height / _scaledGlyphRaster,
+      );
+      _scaledGlyphCache[key] = entry;
+      while (_scaledGlyphCache.length > _maxScaledGlyphCacheSize) {
+        _scaledGlyphCache
+            .remove(_scaledGlyphCache.keys.first)!
+            .image
+            .dispose();
+      }
+    }
+    canvas.drawImageRect(
+      entry.image,
+      Rect.fromLTWH(
+        0,
+        0,
+        entry.image.width.toDouble(),
+        entry.image.height.toDouble(),
+      ),
+      Rect.fromLTWH(
+        offset.dx,
+        offset.dy,
+        entry.logicalWidth,
+        entry.logicalHeight,
+      ),
+      _scaledGlyphPaint,
+    );
+  }
+
+  static ui.Image _rasterizeGlyph(TextPainter painter) {
+    final width = (painter.width * _scaledGlyphRaster).ceil() + 2;
+    final height = (painter.height * _scaledGlyphRaster).ceil() + 2;
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder)..scale(_scaledGlyphRaster);
+    painter.paint(canvas, Offset.zero);
+    final picture = recorder.endRecording();
+    final image = picture.toImageSync(width, height);
+    picture.dispose();
+    return image;
   }
 
   static MaskFilter _blurFilter(double sigma) {
@@ -1059,8 +1849,40 @@ class LyricsLinePainter extends CustomPainter {
     );
   }
 
+  List<LyricLineTrack> _paintLineTracks(
+    LyricRenderConfig config, {
+    required bool hasTranslation,
+    required bool hasRoman,
+  }) {
+    return config.normalizedLineOrder.where((track) {
+      switch (track) {
+        case LyricLineTrack.original:
+          return true;
+        case LyricLineTrack.translation:
+          return hasTranslation &&
+              (config.showTranslation || _translationRevealFactor > 0.001);
+        case LyricLineTrack.romanization:
+          return hasRoman && (config.showRoman || _romanRevealFactor > 0.001);
+      }
+    }).toList();
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
+    final paintWatch = PerfProbe.beginPaint();
+    PerfProbe.notePaintKind(
+      isMainLine: isMainLine,
+      isHighlightActive: isHighlightActive,
+      hasTick: currentTimeListenable != null,
+    );
+    final syncLine = line;
+    if (isMainLine &&
+        isHighlightActive &&
+        syncLine is SyncLyricLine &&
+        syncLine.words.length > 1 &&
+        config.displayMode == LyricDisplayMode.wordByWord) {
+      LyricJitterProbe.sample(_effectiveCurrentTimeMs);
+    }
     if (line.isMetadata) {
       _paintMetadataLine(canvas, size);
     } else if (line is SyncLyricLine &&
@@ -1071,6 +1893,11 @@ class LyricsLinePainter extends CustomPainter {
     } else if (line is LrcLine) {
       _paintLrcLine(canvas, size);
     }
+    PerfProbe.noteLyricLayouts(
+      glyph: _glyphLayoutCount,
+      char: _layoutBuildCount,
+    );
+    PerfProbe.endPaint(paintWatch);
   }
 
   /// 元数据行统一走纯文本样式，不参与逐字缩放/辉光
@@ -1138,6 +1965,7 @@ class LyricsLinePainter extends CustomPainter {
       required int wordIndex,
       required double wordDurationSec,
     }) {
+      if (syncLine.isMetadata) return LyricWordEffect.none;
       return lyricWordEffect(
         duration: Duration(
           microseconds: (wordDurationSec * Duration.microsecondsPerSecond)
@@ -1166,7 +1994,8 @@ class LyricsLinePainter extends CustomPainter {
     }
 
     (double alpha, double hold) glowFor(_WordPaintInfo word) {
-      if (!config.enableGlow ||
+      if (!PerfLayers.glow ||
+          !config.enableGlow ||
           effectFor(
                 wordIndex: word.first.wordIndex,
                 wordDurationSec: word.wordDurationSec,
@@ -1245,7 +2074,7 @@ class LyricsLinePainter extends CustomPainter {
 
     final maxWidth = _wrapContentWidth(size.width, padding);
 
-    final zhMode = LyricViewController.instance.zhConversionMode;
+    final zhMode = AppSettings.instance.zhConversionMode;
 
     final translationWeight = config.discreteFontWeight(
       (config.fontWeight - 50).clamp(100, 900),
@@ -1255,10 +2084,12 @@ class LyricsLinePainter extends CustomPainter {
     );
 
     // ── Determine active track display order ─────────────────────────────────
-    final activeTracks = _activeLineTracks(
+    final hasTranslation = syncLine.translation != null;
+    final hasRoman = syncLine.romanLyric != null;
+    final activeTracks = _paintLineTracks(
       config,
-      hasTranslation: syncLine.translation != null,
-      hasRoman: syncLine.romanLyric != null,
+      hasTranslation: hasTranslation,
+      hasRoman: hasRoman,
     );
     final preTracks = _preOriginalTracks(activeTracks);
     final postTracks = _postOriginalTracks(activeTracks);
@@ -1288,19 +2119,19 @@ class LyricsLinePainter extends CustomPainter {
         if (track == LyricLineTrack.translation &&
             syncLine.translation != null) {
           final translated = ZhConverter.convert(syncLine.translation!, zhMode);
-          final tp = _buildTextPainter(
-            translated,
-            translationColor,
-            translationFontSize,
-            translationWeight,
-            letterSpace,
-            isTranslation: true,
+          final subWatch = PerfProbe.beginSubLayout();
+          final tp = _obtainSubPainter(
+            text: translated,
+            color: _trackPaintColor(translationColor, track),
+            fontSize: translationFontSize,
+            fontWeight: translationWeight,
+            letterSpacing: letterSpace,
             textAlign: blockTextAlign,
+            maxWidth: maxWidth,
           );
-          tp.layout(minWidth: maxWidth, maxWidth: maxWidth);
+          PerfProbe.endSubLayout(subWatch);
           tp.paint(canvas, Offset(padding.left, preCursorY));
           preCursorY += tp.height;
-          recycleTextPainter(tp);
         } else if (track == LyricLineTrack.romanization &&
             syncLine.romanLyric != null) {
           preCursorY += _paintRomanTrack(
@@ -1322,252 +2153,37 @@ class LyricsLinePainter extends CustomPainter {
       }
     }
 
-    // ── Shared measurer (avoids creating one TextPainter per character) ──
-    final measureTp = obtainTextPainter();
-    TextStyle measureStyle(double fs, FontWeight fw) {
-      final family = lyricRenderFontFamily(fontFamily);
-      return TextStyle(
-        fontFamily: family,
-        fontFamilyFallback: appFontFamilyFallback(family),
-        fontSize: fs,
-        fontWeight: fw,
-        letterSpacing: 0,
-        height: config.primaryLineHeight(),
-        fontVariations: lyricWeightVariations(family, fw.value),
-      );
-    }
-
-    // ── Collect all character positions ─────────────────────────────────────
-    final charInfos = <_CharInfo>[];
-    final contentRight = padding.left + maxWidth;
-    final layoutCursor = LyricWordLayoutCursor(
-      x: padding.left,
-      y: preTracks.isNotEmpty ? preCursorY : padding.top,
-      firstOnLine: true,
+    // ── 字位排版与播放进度无关，按行缓存；每帧只重算进度 ──────────
+    final charLayout = _obtainCharLayout(
+      syncLine: syncLine,
+      sizeWidth: size.width,
+      padding: padding,
+      maxWidth: maxWidth,
+      lineHeight: lineHeight,
+      fontSize: fontSize,
+      fontWeight: fontWeight,
+      zhMode: zhMode,
+      startY: preTracks.isNotEmpty ? preCursorY : padding.top,
+      hasTranslation: hasTranslation,
+      hasRoman: hasRoman,
     );
-    for (int wordIndex = 0; wordIndex < syncLine.words.length; wordIndex++) {
-      final word = syncLine.words[wordIndex];
-      final isObscene = word.obscene;
-      final wordTotalChars = isObscene
-          ? word.content.runes.length
-          : word.content.characters.length;
-      if (wordTotalChars == 0) continue;
-      final wordStartMs = word.start.inMilliseconds.toDouble();
-      final wordEndMs = wordStartMs + word.length.inMilliseconds.toDouble();
-      final wordDurationSec = word.length.inMilliseconds / 1000.0;
-
-      // 单词级别的上抬动画：高亮与上抬同源
-
-      final convertedChars = <String>[];
-      final charWidths = <double>[];
-      double wordWidth = 0.0;
-
-      void measureRawChar(String rawChar) {
-        final char = ZhConverter.convert(rawChar, zhMode);
-        final ck = '$char|$fontSize|${fontWeight.value}|$fontFamily';
-        final cached = _measureCache[ck];
-        if (cached != null) {
-          convertedChars.add(char);
-          charWidths.add(cached);
-          wordWidth += cached;
-        } else {
-          measureTp.text = TextSpan(
-            text: char,
-            style: measureStyle(fontSize, fontWeight),
-          );
-          measureTp.layout();
-          final cw = measureTp.width;
-          convertedChars.add(char);
-          charWidths.add(cw);
-          wordWidth += cw;
-          _measureCache[ck] = cw;
-          if (_measureCache.length > _maxMeasureCacheSize) {
-            _measureCache.remove(_measureCache.keys.first);
-          }
-        }
-      }
-
-      if (isObscene) {
-        for (var i = 0; i < wordTotalChars; i++) {
-          measureRawChar('_');
-        }
-      } else {
-        for (final rawChar in word.content.characters) {
-          measureRawChar(rawChar);
-        }
-      }
-
-      if (!layoutCursor.firstOnLine &&
-          layoutCursor.x + wordWidth > contentRight - 1.0) {
-        layoutCursor.x = padding.left;
-        layoutCursor.y += lineHeight;
-        layoutCursor.firstOnLine = true;
-        layoutCursor.visualLineCount++;
-      }
-
-      // ── 词级波浪窗口进度计算 ───────────────────────────
-      // stepRatio = 0.1：前一个字动画跑到 10% 时，后一个字开始
-      // waveWidth = 1.0 / (stepRatio * (charCount - 1) + 1.0)
-      // windowStart[i] = i * stepRatio * waveWidth
-      // charProgress = (wordProgress - windowStart[i]) / waveWidth
-      final wordProgress = _calcWordProgress(
-        currentTimeMs,
-        wordStartMs,
-        wordEndMs,
-      );
-      final realWordProgress = _calcWordProgress(
-        _effectiveCurrentTimeMs,
-        wordStartMs,
-        wordEndMs,
-      );
-      final wordEffect = effectFor(
-        wordIndex: wordIndex,
-        wordDurationSec: wordDurationSec,
-      );
-
-      double? prevNonPunctProgress;
-      double? prevNonPunctEffect;
-      int animIndex = 0;
-
-      layoutTimedWordChars(
-        chars: convertedChars,
-        widths: charWidths,
-        contentLeft: padding.left,
-        contentRight: contentRight,
-        lineHeight: lineHeight,
-        cursor: layoutCursor,
-        onPlace: (i, x, y) {
-          final char = convertedChars[i];
-          final computedProgress = lyricCharWaveProgress(
-            wordProgress: wordProgress,
-            charIndex: animIndex,
-            charCount: wordTotalChars,
-          );
-
-          final double charProgress;
-          final isPunctuation = _isPunctuation(char);
-          if (isPunctuation && prevNonPunctProgress != null) {
-            charProgress = prevNonPunctProgress!;
-          } else {
-            charProgress = computedProgress;
-            if (!isPunctuation) {
-              prevNonPunctProgress = computedProgress;
-            }
-          }
-
-          // 上抬跟唱标走，不在排版时按词时长算。
-          const yLift = 0.0;
-
-          final double effectProgress;
-          if (isPunctuation && prevNonPunctEffect != null) {
-            effectProgress = prevNonPunctEffect!;
-          } else {
-            final realCharProgress = lyricCharWaveProgress(
-              wordProgress: realWordProgress,
-              charIndex: animIndex,
-              charCount: wordTotalChars,
-            );
-            effectProgress = wordEffect == LyricWordEffect.none
-                ? charProgress
-                : lyricCappedEffectProgress(
-                    warpedProgress: charProgress,
-                    realProgress: realCharProgress,
-                  );
-            if (!isPunctuation) {
-              prevNonPunctEffect = effectProgress;
-            }
-          }
-
-          charInfos.add(
-            _CharInfo(
-              char: char,
-              x: x,
-              y: y,
-              width: charWidths[i],
-              yLift: yLift,
-              charProgress: charProgress,
-              wordProgress: wordProgress,
-              effectProgress: effectProgress,
-              wordIndex: wordIndex,
-              wordCharIndex: animIndex,
-              wordDurationSec: wordDurationSec,
-            ),
-          );
-          animIndex++;
-        },
-      );
-      // 词间间距，匹配 Widget 路径的 SizedBox(width: primarySize * 0.12)
-      layoutCursor.x += fontSize * 0.12;
-    }
-    var cursorY = layoutCursor.y + lineHeight;
-
+    final charInfos = charLayout.chars;
     if (charInfos.isEmpty) {
-      recycleTextPainter(measureTp);
       canvas.restore();
       return;
     }
+    _applyCharProgress(
+      charInfos,
+      charLayout,
+      syncLine,
+      (wordIndex, wordDurationSec) =>
+          effectFor(wordIndex: wordIndex, wordDurationSec: wordDurationSec),
+    );
+    var cursorY = charLayout.endY;
 
-    final wordPlacedCounts = <int, int>{};
-    for (final info in charInfos) {
-      wordPlacedCounts[info.wordIndex] =
-          (wordPlacedCounts[info.wordIndex] ?? 0) + 1;
-    }
+    final wordPlacedCounts = charLayout.wordPlacedCounts;
 
-    // ── Group characters by visual line (Y position) ─────────────────────────
-    final lineGroups = <_LineGroup>[];
-    _LineGroup? currentGroup;
-    for (final info in charInfos) {
-      if (currentGroup == null || info.y != currentGroup.y) {
-        currentGroup = _LineGroup(y: info.y, chars: []);
-        lineGroups.add(currentGroup);
-      }
-      currentGroup.chars.add(info);
-    }
-
-    // ── Apply text alignment (per-line, matching Widget Wrap behavior) ───────
-    // 所有值都在逻辑（缩放）空间中，直接计算即可
-    if (_effectiveTextAlign != LyricTextAlign.left) {
-      for (final group in lineGroups) {
-        if (group.chars.isEmpty) continue;
-        var left = double.infinity;
-        var right = double.negativeInfinity;
-        for (final char in group.chars) {
-          if (char.x < left) left = char.x;
-          final charRight = char.x + char.width;
-          if (charRight > right) right = charRight;
-        }
-        final lineWidth = right - left;
-
-        final lineStartX = switch (_effectiveTextAlign) {
-          LyricTextAlign.center => padding.left + (maxWidth - lineWidth) / 2,
-          LyricTextAlign.right => padding.left + maxWidth - lineWidth,
-          LyricTextAlign.left => padding.left,
-        };
-        final offset = lineStartX - left;
-
-        for (int i = 0; i < group.chars.length; i++) {
-          final original = group.chars[i];
-          group.chars[i] = _CharInfo(
-            char: original.char,
-            x: original.x + offset,
-            y: original.y,
-            width: original.width,
-            yLift: original.yLift,
-            charProgress: original.charProgress,
-            wordProgress: original.wordProgress,
-            effectProgress: original.effectProgress,
-            wordIndex: original.wordIndex,
-            wordCharIndex: original.wordCharIndex,
-            wordDurationSec: original.wordDurationSec,
-          );
-        }
-      }
-      // 重建 charInfos，确保 Pass 1 也使用对齐后的坐标
-      charInfos.clear();
-      for (final group in lineGroups) {
-        charInfos.addAll(group.chars);
-      }
-    }
+    final lineGroups = charLayout.groups;
 
     if (!isMainVocalActive) {
       _applyExitCharLifts(charInfos);
@@ -1604,6 +2220,7 @@ class LyricsLinePainter extends CustomPainter {
       double glowAlpha = 0.0,
       double glowHold = 0.0,
       bool paintText = true,
+      bool Function(_CharInfo info)? charFilter,
     }) {
       final wc = word.chars;
       if (wc.isEmpty) return;
@@ -1626,6 +2243,7 @@ class LyricsLinePainter extends CustomPainter {
         if (paintText) {
           // 按逐字布局坐标画，避免整词 TextSpan 的 kerning 和测量 x 不一致。
           for (final info in wc) {
+            if (charFilter != null && !charFilter(info)) continue;
             _paintStableGlyph(
               canvas: canvas,
               tp: tp,
@@ -1648,31 +2266,10 @@ class LyricsLinePainter extends CustomPainter {
       final farGlowSigma = (fontSize * (0.22 + 0.05 * effectStrength))
           .clamp(7.0, 12.0)
           .toDouble();
-      final nearGlowPaint = hasGlow
-          ? (Paint()
-              ..maskFilter = _blurFilter(nearGlowSigma)
-              ..blendMode = BlendMode.screen)
-          : null;
-      final farGlowPaint = hasGlow
-          ? (Paint()
-              ..maskFilter = _blurFilter(farGlowSigma)
-              ..blendMode = BlendMode.screen)
-          : null;
-      final nearGlowStyle = nearGlowPaint == null
-          ? null
-          : style.copyWith(
-              color: null,
-              foreground: nearGlowPaint,
-              shadows: null,
-            );
-      final farGlowStyle = farGlowPaint == null
-          ? null
-          : style.copyWith(
-              color: null,
-              foreground: farGlowPaint,
-              shadows: null,
-            );
+      final glowBaseSignature = hasGlow ? _styleSignature(style) : 0;
+      final glyphBaseline = _glyphBaseline(style);
       for (final info in wc) {
+        if (charFilter != null && !charFilter(info)) continue;
         final paintOffset = Offset(info.x, info.y + info.yLift);
         final scale = lyricExitScale(
           lyricCharacterScale(
@@ -1687,44 +2284,64 @@ class LyricsLinePainter extends CustomPainter {
         if (needsScale) {
           canvas.save();
           final centerX = paintOffset.dx + info.width / 2;
-          final baselineY = paintOffset.dy + lineHeight;
+          final baselineY = paintOffset.dy + glyphBaseline;
           canvas.translate(centerX, baselineY);
           canvas.scale(scale);
           canvas.translate(-centerX, -baselineY);
         }
-        if (nearGlowPaint != null &&
-            nearGlowStyle != null &&
-            farGlowPaint != null &&
-            farGlowStyle != null) {
+        if (hasGlow) {
           var pulse = _lyricEffectParabola(info.effectProgress);
           if (glowHold > 0.0) {
             pulse = max(pulse, info.charProgress * glowHold);
           }
           pulse = lyricExitGlowAlpha(pulse, exitMix);
-          final adjustedAlpha = resolvedGlowColor!.a * glowAlpha * pulse;
+          final adjustedAlpha = resolvedGlowColor.a * glowAlpha * pulse;
           if (adjustedAlpha > 0.02) {
-            farGlowPaint.color = resolvedGlowColor.withValues(
-              alpha: adjustedAlpha * 0.55,
+            final glowColor = resolvedGlowColor;
+            _paintGlowGlyph(
+              canvas: canvas,
+              char: info.char,
+              glow: _glowStyleEntry(
+                base: style,
+                baseSignature: glowBaseSignature,
+                sigma: farGlowSigma,
+                color: glowColor,
+                alpha: adjustedAlpha * 0.55,
+              ),
+              offset: paintOffset,
             );
-            tp.text = TextSpan(text: info.char, style: farGlowStyle);
-            tp.layout();
-            tp.paint(canvas, paintOffset);
-            nearGlowPaint.color = resolvedGlowColor.withValues(
-              alpha: adjustedAlpha,
+            _paintGlowGlyph(
+              canvas: canvas,
+              char: info.char,
+              glow: _glowStyleEntry(
+                base: style,
+                baseSignature: glowBaseSignature,
+                sigma: nearGlowSigma,
+                color: glowColor,
+                alpha: adjustedAlpha,
+              ),
+              offset: paintOffset,
             );
-            tp.text = TextSpan(text: info.char, style: nearGlowStyle);
-            tp.layout();
-            tp.paint(canvas, paintOffset);
           }
         }
         if (paintText) {
-          _paintStableGlyph(
-            canvas: canvas,
-            tp: tp,
-            char: info.char,
-            style: style,
-            offset: paintOffset,
-          );
+          if (needsScale && !opacityAnimating && _glyphStyleCacheable(style)) {
+            // 缩放中的字走位图，避免 Skia 每帧按新尺寸重栅格化字形
+            _paintScaledGlyph(
+              canvas: canvas,
+              char: info.char,
+              style: style,
+              offset: paintOffset,
+            );
+          } else {
+            _paintStableGlyph(
+              canvas: canvas,
+              tp: tp,
+              char: info.char,
+              style: style,
+              offset: paintOffset,
+            );
+          }
         }
         if (needsScale) {
           canvas.restore();
@@ -1737,42 +2354,22 @@ class LyricsLinePainter extends CustomPainter {
       final group = lineGroups[groupIndex];
       if (group.chars.isEmpty) continue;
 
-      final words = <_WordPaintInfo>[];
-      List<_CharInfo>? currentChars;
-      StringBuffer? currentText;
-      var currentHasLift = false;
-      int? currentWordIndex;
-      void finishWord() {
-        final chars = currentChars;
-        final text = currentText;
-        if (chars == null || text == null || chars.isEmpty) return;
-        final first = chars.first;
-        final word = _WordPaintInfo(
-          chars: chars,
-          text: text.toString(),
-          hasLift: currentHasLift,
-          wordProgress: first.wordProgress,
-          wordDurationSec: first.wordDurationSec,
-        );
-        words.add(word);
-      }
-
-      for (final info in group.chars) {
-        if (currentChars == null || info.wordIndex != currentWordIndex) {
-          finishWord();
-          currentChars = <_CharInfo>[];
-          currentText = StringBuffer();
-          currentHasLift = false;
-          currentWordIndex = info.wordIndex;
+      final words = charLayout.words[groupIndex];
+      // hasLift 依赖本帧退场上抬，逐词刷新
+      for (final wc in words) {
+        var hasLift = false;
+        for (final info in wc.chars) {
+          if (info.yLift != 0.0) {
+            hasLift = true;
+            break;
+          }
         }
-        currentChars.add(info);
-        currentText!.write(info.char);
-        currentHasLift = currentHasLift || info.yLift != 0.0;
+        wc.hasLift = hasLift;
       }
-      finishWord();
 
       if (!isHighlightActive) {
-        final fadeEffects = config.enableGlow && exitMix > 0.01;
+        final fadeEffects =
+            PerfLayers.glow && config.enableGlow && exitMix > 0.01;
         for (final wc in words) {
           if (!fadeEffects) {
             paintWord(wc, dimStyle, wc.hasLift);
@@ -1805,7 +2402,6 @@ class LyricsLinePainter extends CustomPainter {
         bottom = bottom > wy + lineHeight ? bottom : wy + lineHeight;
       }
 
-      const gapUnits = 0.45;
       double wordReveal(_WordPaintInfo wc) {
         return lyricWrappedWordReveal(
           wordProgress: wc.wordProgress,
@@ -1823,59 +2419,23 @@ class LyricsLinePainter extends CustomPainter {
         }
       }
 
+      // 唱标位置按词内时间比例推进：一个词的推进区间从上一个词的右沿算起，
+      // 词与词之间的空白并入这一段一起走完。原先每进一个词就瞬间吃掉 0.45 个字宽，
+      // 一帧之内唱标跳一格，抬升也跟着抖一下。
+      var highlightR = words.first.first.x;
       double? prevR;
-      double reveal = 0.0;
-      for (int wi = 0; wi < words.length; wi++) {
-        final wc = words[wi];
-        final wp = wc.first.wordProgress.clamp(0.0, 1.0);
-        if (wp <= 0.0) break;
+      for (final wc in words) {
+        if (wc.first.wordProgress <= 0.0) break;
         final wR = wc.last.x + wc.last.width;
-        if (wi > 0 && prevR != null) {
-          reveal += gapUnits;
-        }
-        reveal += wordReveal(wc);
+        final progress = wc.length <= 0
+            ? 1.0
+            : (wordReveal(wc) / wc.length).clamp(0.0, 1.0);
+        final from = prevR ?? wc.first.x;
+        highlightR = from + (wR - from) * progress;
+        if (progress < 1.0) break;
         prevR = wR;
       }
-      if (reveal <= 0.0) {
-        for (final wc in words) {
-          paintWord(wc, dimStyle, wc.hasLift);
-        }
-        continue;
-      }
-
-      double highlightR = words.first.first.x;
-      var rem = reveal;
-      prevR = null;
-      for (int wi = 0; wi < words.length; wi++) {
-        final wc = words[wi];
-        final wp = wc.first.wordProgress.clamp(0.0, 1.0);
-        if (wp <= 0.0) break;
-        final wL = wc.first.x;
-        final wR = wc.last.x + wc.last.width;
-        if (wi > 0 && prevR != null) {
-          if (rem >= gapUnits) {
-            highlightR = wL;
-            rem -= gapUnits;
-          } else {
-            final lp = (rem / gapUnits).clamp(0.0, 1.0);
-            highlightR = prevR + (wL - prevR) * lp;
-            break;
-          }
-        }
-        for (final info in wc.chars) {
-          if (rem >= 1.0) {
-            highlightR = info.x + info.width;
-            rem -= 1.0;
-          } else {
-            final lp = rem.clamp(0.0, 1.0);
-            highlightR = info.x + info.width * lp;
-            rem = 0.0;
-            break;
-          }
-        }
-        if (rem <= 0.0) break;
-        prevR = wR;
-      }
+      if (groupIndex == 0) debugLyricSweepPx = highlightR;
       if (highlightR <= left) {
         for (final wc in words) {
           paintWord(wc, dimStyle, wc.hasLift);
@@ -1887,7 +2447,7 @@ class LyricsLinePainter extends CustomPainter {
       final bounds = Rect.fromLTRB(left, top, right, bottom);
       final bw = bounds.width <= 0 ? 1.0 : bounds.width;
       final sweepP = ((highlightR - left) / bw).clamp(0.0, 1.0);
-      final feather = (32.0 / bw).clamp(0.04, 0.18);
+      final feather = (_featherPx / bw).clamp(0.04, 0.18);
       final p1 = (sweepP + feather * 0.35).clamp(sweepP, 1.0);
       final featherEnd = left + bw * p1;
       final clippedHighlightR = highlightR.clamp(left, right).toDouble();
@@ -1909,26 +2469,16 @@ class LyricsLinePainter extends CustomPainter {
           ],
           stops: [0.0, sweepP, p1],
         ).createShader(bounds);
-      if (blurSigma > 0.01) {
-        gradientPaint.maskFilter = _blurFilter(blurSigma);
-      }
-      final gradientPlayedStyle = _copyTextStyleWithForeground(
-        playedStyle,
-        gradientPaint,
-      );
 
-      if (isMainVocalActive) {
+      if (isMainVocalActive && config.liftStyle == LyricLiftStyle.cosine) {
         final lineEndX = identical(group, lineGroups.last)
             ? right
             : right + 3.0 * fontSize;
         // 这一视觉行只跟自己的唱标。还没唱到的折行保持原高度。
+        // 唱标位置直接取这一帧的唱标，不做逐帧限速：限速会让抬升依赖帧率，
+        // 掉帧时抬升落后、补帧时追一段，看着就是抖。还没唱到的折行从行首算起。
         final liftGate = liftGateListenable?.value ?? 1.0;
-        final cursorX = _followLiftCursor(
-          clippedHighlightR,
-          fontSize,
-          originX: left,
-          row: groupIndex,
-        );
+        final cursorX = clippedHighlightR;
         for (final wc in words) {
           for (final info in wc.chars) {
             info.yLift = lyricGatedLiftPx(
@@ -1938,7 +2488,6 @@ class LyricsLinePainter extends CustomPainter {
                 lineEndX: lineEndX,
                 fontSize: fontSize,
                 liftPeak: config.liftPeak,
-                lineLeft: left,
               ),
               liftGate,
             );
@@ -1982,7 +2531,68 @@ class LyricsLinePainter extends CustomPainter {
       } else if (clippedHighlightR > left) {
         canvas.save();
         canvas.clipRect(playedClip);
-        paintPlayedLayer(gradientPlayedStyle);
+        // 扫光不透明段用纯色缓存字形；渐变带不再逐字用渐变样式排版
+        // （带动画的 style 每帧都要重新 layout，单字约 0.8ms），
+        // 改成：纯色字形画进小图层，再用 dstIn 渐变遮罩淡出，视觉等价。
+        final solidEnd = left + bw * sweepP;
+        final fadeEnd = left + bw * p1;
+        bool isSolid(_CharInfo info) => info.x + info.width <= solidEnd + 0.01;
+        bool isFade(_CharInfo info) =>
+            info.x < fadeEnd - 0.01 && !isSolid(info);
+        for (final wc in words) {
+          paintWord(
+            wc,
+            playedStyle,
+            wc.hasLift,
+            applyScale: config.enableGlow,
+            charFilter: isSolid,
+          );
+        }
+        // 渐变带要盖住跨在扫光位置上的那个字。只从 solidEnd 起，
+        // 这个字的左半边会被图层边界裁掉，暗色层露出来、只剩扫光处的窄条，
+        // 看起来就是灰字上叠了一道错位的白影。
+        // 起点取带内最左字的左沿，再按字宽留缩放余量：
+        // 字最多放大到 1.26 倍，左沿理论外扩 13% 字宽，这里取 16% 留余量。
+        var bandLeft = solidEnd;
+        for (final wc in words) {
+          for (final info in wc.chars) {
+            final pad = info.width * 0.16;
+            if (isFade(info) && info.x - pad < bandLeft) {
+              bandLeft = info.x - pad;
+            }
+          }
+        }
+        bandLeft = bandLeft.clamp(left - 2.0, right);
+        final bandRight = (fadeEnd + 2.0).clamp(left, right + 2.0);
+        if (bandRight > bandLeft) {
+          final bandRect = Rect.fromLTRB(
+            bandLeft,
+            top - clipPad,
+            bandRight,
+            bottom + clipPad,
+          );
+          canvas.saveLayer(bandRect, Paint());
+          for (final wc in words) {
+            paintWord(
+              wc,
+              playedStyle,
+              wc.hasLift,
+              applyScale: config.enableGlow,
+              charFilter: isFade,
+            );
+          }
+          canvas.drawRect(
+            // 遮罩必须比图层边界大一圈：saveLayer 的 bounds 会被 Skia 向外扩
+            // 1px 以容纳抗锯齿，而 dstIn 只作用于实际画到的像素。若遮罩严格
+            // 等于 bandRect，右边界那一列落在遮罩之外，会保留图层里的白色字形，
+            // 在暗字上留下一条随扫光移动的 1px 白竖线。
+            bandRect.inflate(2.0),
+            Paint()
+              ..shader = gradientPaint.shader
+              ..blendMode = BlendMode.dstIn,
+          );
+          canvas.restore();
+        }
         canvas.restore();
       }
     }
@@ -1990,7 +2600,6 @@ class LyricsLinePainter extends CustomPainter {
     debugLyricCharYLifts = [for (final info in charInfos) info.yLift];
     if (isMainVocalActive) {
       _captureCharLifts(charInfos);
-      liftCache?.restoreCursorFromPlayback = false;
     }
 
     // ── Post-original sub-tracks ─────────────────────────────────────────────
@@ -2013,20 +2622,20 @@ class LyricsLinePainter extends CustomPainter {
         if (track == LyricLineTrack.translation &&
             syncLine.translation != null) {
           final translated = ZhConverter.convert(syncLine.translation!, zhMode);
-          final tp = _buildTextPainter(
-            translated,
-            translationColor,
-            translationFontSize,
-            translationWeight,
-            letterSpace,
-            isTranslation: true,
+          final subWatch = PerfProbe.beginSubLayout();
+          final tp = _obtainSubPainter(
+            text: translated,
+            color: _trackPaintColor(translationColor, track),
+            fontSize: translationFontSize,
+            fontWeight: translationWeight,
+            letterSpacing: letterSpace,
             textAlign: blockTextAlign,
+            maxWidth: maxWidth,
           );
-          tp.layout(minWidth: maxWidth, maxWidth: maxWidth);
+          PerfProbe.endSubLayout(subWatch);
           debugLyricTranslationY = cursorY;
           tp.paint(canvas, Offset(padding.left, cursorY));
           cursorY += tp.height;
-          recycleTextPainter(tp);
         } else if (track == LyricLineTrack.romanization &&
             syncLine.romanLyric != null) {
           cursorY += _paintRomanTrack(
@@ -2053,11 +2662,15 @@ class LyricsLinePainter extends CustomPainter {
     final bgRomanLyric = syncLine.bg?.romanLyric;
     final bgTranslation = syncLine.bgTranslation;
     final hasBg = bgText != null && bgText.isNotEmpty;
-    final hasBgRoman =
-        config.showRoman && bgRomanLyric != null && bgRomanLyric.isNotEmpty;
+    final hasBgRoman = bgRomanLyric != null && bgRomanLyric.isNotEmpty;
     final hasBgTranslation = bgTranslation != null && bgTranslation.isNotEmpty;
     final hasBgWords = syncLine.bgWords.isNotEmpty;
-    if (hasBg || hasBgRoman || hasBgTranslation || hasBgWords) {
+    final bgTracks = _paintLineTracks(
+      config,
+      hasTranslation: hasBgTranslation,
+      hasRoman: hasBgRoman,
+    );
+    if (hasBg || bgTracks.length > 1 || hasBgWords) {
       final bgOpacity = _bgOpacity(syncLine);
       if (bgOpacity > 0.001) {
         final bgFontSize = fontSize * 0.60;
@@ -2111,11 +2724,6 @@ class LyricsLinePainter extends CustomPainter {
         }
         // 高度由 _bgHeightFactor 在 measureHeight 中控制，画布自然 clip
 
-        final bgTracks = _activeLineTracks(
-          config,
-          hasTranslation: hasBgTranslation,
-          hasRoman: hasBgRoman,
-        );
         final bgPreTracks = _preOriginalTracks(bgTracks);
         final bgPostTracks = _postOriginalTracks(bgTracks);
 
@@ -2125,12 +2733,20 @@ class LyricsLinePainter extends CustomPainter {
               return;
             case LyricLineTrack.translation:
               if (hasBgTranslation) {
-                paintBgLine(bgTranslation, bgFontSize * 0.90, bgUnplayedColor);
+                paintBgLine(
+                  bgTranslation,
+                  bgFontSize * 0.90,
+                  _trackPaintColor(bgUnplayedColor, track),
+                );
               }
               return;
             case LyricLineTrack.romanization:
               if (hasBgRoman) {
-                paintBgLine(bgRomanLyric, bgFontSize * 0.85, bgUnplayedColor);
+                paintBgLine(
+                  bgRomanLyric,
+                  bgFontSize * 0.85,
+                  _trackPaintColor(bgUnplayedColor, track),
+                );
               }
               return;
           }
@@ -2284,7 +2900,6 @@ class LyricsLinePainter extends CustomPainter {
     }
 
     // 回收 TextPainter
-    recycleTextPainter(measureTp);
     recycleTextPainter(tp);
 
     canvas.restore();
@@ -2295,7 +2910,7 @@ class LyricsLinePainter extends CustomPainter {
 
     canvas.save();
 
-    final zhMode = LyricViewController.instance.zhConversionMode;
+    final zhMode = AppSettings.instance.zhConversionMode;
     final fontSize = config.primaryFontSize(isMainLine: isMainLine);
     final letterSpace = config.letterSpacing(fontSize: fontSize);
     final fontWeight = config.discreteFontWeight(config.fontWeight);
@@ -2344,9 +2959,7 @@ class LyricsLinePainter extends CustomPainter {
 
     // ── 收集所有翻译文本（含 ┃ 分隔的额外翻译）───────────────────────────
     final transTexts = <String>[];
-    if (config.showTranslation &&
-        lrcLine.translation != null &&
-        lrcLine.translation!.trim().isNotEmpty) {
+    if (lrcLine.translation != null && lrcLine.translation!.trim().isNotEmpty) {
       transTexts.add(lrcLine.translation!);
     }
     for (var i = 1; i < splited.length; i++) {
@@ -2356,7 +2969,7 @@ class LyricsLinePainter extends CustomPainter {
       }
     }
 
-    final activeTracks = _activeLineTracks(
+    final activeTracks = _paintLineTracks(
       config,
       hasTranslation: transTexts.isNotEmpty,
       hasRoman: lrcLine.romanLyric != null,
@@ -2385,7 +2998,7 @@ class LyricsLinePainter extends CustomPainter {
           final translated = ZhConverter.convert(trans, zhMode);
           final tTp = _buildTextPainter(
             translated,
-            translationColor,
+            _trackPaintColor(translationColor, track),
             translationFontSize,
             translationWeight,
             letterSpace,
@@ -2402,7 +3015,7 @@ class LyricsLinePainter extends CustomPainter {
         final romanText = ZhConverter.convert(lrcLine.romanLyric!, zhMode);
         final rTp = _buildTextPainter(
           romanText,
-          secondaryColor,
+          _trackPaintColor(secondaryColor, track),
           romanFontSize,
           romanWeight,
           letterSpace,
@@ -2442,7 +3055,7 @@ class LyricsLinePainter extends CustomPainter {
             final translated = ZhConverter.convert(trans, zhMode);
             final tTp = _buildTextPainter(
               translated,
-              translationColor,
+              _trackPaintColor(translationColor, track),
               translationFontSize,
               translationWeight,
               letterSpace,
@@ -2465,7 +3078,7 @@ class LyricsLinePainter extends CustomPainter {
           final romanText = ZhConverter.convert(lrcLine.romanLyric!, zhMode);
           final rTp = _buildTextPainter(
             romanText,
-            secondaryColor,
+            _trackPaintColor(secondaryColor, track),
             romanFontSize,
             romanWeight,
             letterSpace,
@@ -2492,7 +3105,7 @@ class LyricsLinePainter extends CustomPainter {
 
     canvas.save();
 
-    final zhMode = LyricViewController.instance.zhConversionMode;
+    final zhMode = AppSettings.instance.zhConversionMode;
     final fontSize = config.primaryFontSize(isMainLine: isMainLine);
     final letterSpace = config.letterSpacing(fontSize: fontSize);
     final fontWeight = config.discreteFontWeight(config.fontWeight);
@@ -2537,15 +3150,11 @@ class LyricsLinePainter extends CustomPainter {
 
     final mainText = ZhConverter.convert(syncLine.content, zhMode);
     final hasTranslation =
-        config.showTranslation &&
-        syncLine.translation != null &&
-        syncLine.translation!.trim().isNotEmpty;
+        syncLine.translation != null && syncLine.translation!.trim().isNotEmpty;
     final hasRoman =
-        config.showRoman &&
-        syncLine.romanLyric != null &&
-        syncLine.romanLyric!.isNotEmpty;
+        syncLine.romanLyric != null && syncLine.romanLyric!.isNotEmpty;
 
-    final activeTracks = _activeLineTracks(
+    final activeTracks = _paintLineTracks(
       config,
       hasTranslation: hasTranslation,
       hasRoman: hasRoman,
@@ -2572,7 +3181,7 @@ class LyricsLinePainter extends CustomPainter {
         final translated = ZhConverter.convert(syncLine.translation!, zhMode);
         final tTp = _buildTextPainter(
           translated,
-          translationColor,
+          _trackPaintColor(translationColor, track),
           translationFontSize,
           translationWeight,
           letterSpace,
@@ -2624,7 +3233,7 @@ class LyricsLinePainter extends CustomPainter {
           final translated = ZhConverter.convert(syncLine.translation!, zhMode);
           final tTp = _buildTextPainter(
             translated,
-            translationColor,
+            _trackPaintColor(translationColor, track),
             translationFontSize,
             translationWeight,
             letterSpace,
@@ -2658,6 +3267,7 @@ class LyricsLinePainter extends CustomPainter {
     recycleTextPainter(mainTp);
     canvas.restore();
   }
+
 
   /// 绘制罗马音轨道。
   ///
@@ -2790,6 +3400,476 @@ class LyricsLinePainter extends CustomPainter {
     return spans.isEmpty ? null : spans;
   }
 
+  // 取字位排版：命中缓存时零排版，未命中才重建
+  _LineCharLayout _obtainCharLayout({
+    required SyncLyricLine syncLine,
+    required double sizeWidth,
+    required EdgeInsets padding,
+    required double maxWidth,
+    required double lineHeight,
+    required double fontSize,
+    required FontWeight fontWeight,
+    required ZhConversionMode zhMode,
+    required double startY,
+    required bool hasTranslation,
+    required bool hasRoman,
+  }) {
+    final key = _LineLayoutKey(
+      line: line,
+      width: sizeWidth,
+      config: config,
+      fontFamily: fontFamily,
+      agent: agent,
+      zhMode: zhMode,
+      balancedWrap: AppSettings.instance.lyricBalancedWrap,
+      isMainLine: isMainLine,
+      hasTranslation: hasTranslation,
+      hasRoman: hasRoman,
+    );
+    final cached = _layoutCache[key];
+    if (cached != null) {
+      _layoutCache.remove(key);
+      _layoutCache[key] = cached;
+      return cached;
+    }
+    _layoutBuildCount++;
+    final built = _buildCharLayout(
+      syncLine: syncLine,
+      padding: padding,
+      maxWidth: maxWidth,
+      lineHeight: lineHeight,
+      fontSize: fontSize,
+      fontWeight: fontWeight,
+      zhMode: zhMode,
+      startY: startY,
+    );
+    if (_layoutCache.length >= _maxLayoutCacheSize) {
+      _layoutCache.remove(_layoutCache.keys.first);
+    }
+    _layoutCache[key] = built;
+    return built;
+  }
+
+  _LineCharLayout _buildCharLayout({
+    required SyncLyricLine syncLine,
+    required EdgeInsets padding,
+    required double maxWidth,
+    required double lineHeight,
+    required double fontSize,
+    required FontWeight fontWeight,
+    required ZhConversionMode zhMode,
+    required double startY,
+  }) {
+    // ── Shared measurer (avoids creating one TextPainter per character) ──
+    final measureTp = obtainTextPainter();
+    TextStyle measureStyle(double fs, FontWeight fw) {
+      final family = lyricRenderFontFamily(fontFamily);
+      return TextStyle(
+        fontFamily: family,
+        fontFamilyFallback: appFontFamilyFallback(family),
+        fontSize: fs,
+        fontWeight: fw,
+        letterSpacing: 0,
+        height: config.primaryLineHeight(),
+        fontVariations: lyricWeightVariations(family, fw.value),
+      );
+    }
+
+    final charInfos = <_CharInfo>[];
+    final wordTotalChars = List<int>.filled(syncLine.words.length, 0);
+    final contentRight = padding.left + maxWidth;
+    final wordGap = fontSize * 0.12;
+
+    // 先量出每个词的字符宽度，再统一决定断行位置
+    final measuredWords = <_MeasuredWord>[];
+    for (int wordIndex = 0; wordIndex < syncLine.words.length; wordIndex++) {
+      final word = syncLine.words[wordIndex];
+      final isObscene = word.obscene;
+      final totalChars = isObscene
+          ? word.content.runes.length
+          : word.content.characters.length;
+      wordTotalChars[wordIndex] = totalChars;
+      if (totalChars == 0) {
+        measuredWords.add(const _MeasuredWord.empty());
+        continue;
+      }
+      final wordDurationSec = word.length.inMilliseconds / 1000.0;
+
+      final convertedChars = <String>[];
+      final charWidths = <double>[];
+      double wordWidth = 0.0;
+
+      void measureRawChar(String rawChar) {
+        final char = ZhConverter.convert(rawChar, zhMode);
+        final ck = '$char|$fontSize|${fontWeight.value}|$fontFamily';
+        final cached = _measureCache[ck];
+        if (cached != null) {
+          convertedChars.add(char);
+          charWidths.add(cached);
+          wordWidth += cached;
+        } else {
+          measureTp.text = TextSpan(
+            text: char,
+            style: measureStyle(fontSize, fontWeight),
+          );
+          measureTp.layout();
+          final cw = measureTp.width;
+          convertedChars.add(char);
+          charWidths.add(cw);
+          wordWidth += cw;
+          _measureCache[ck] = cw;
+          if (_measureCache.length > _maxMeasureCacheSize) {
+            _measureCache.remove(_measureCache.keys.first);
+          }
+        }
+      }
+
+      if (isObscene) {
+        for (var i = 0; i < totalChars; i++) {
+          measureRawChar('_');
+        }
+      } else {
+        for (final rawChar in word.content.characters) {
+          measureRawChar(rawChar);
+        }
+      }
+
+      measuredWords.add(
+        _MeasuredWord(
+          chars: convertedChars,
+          widths: charWidths,
+          width: wordWidth,
+          durationSec: wordDurationSec,
+        ),
+      );
+    }
+
+    final breakPlan = AppSettings.instance.lyricBalancedWrap
+        ? balancedLyricBreaks(
+            words: [for (final measured in measuredWords) measured.chars],
+            widths: [for (final measured in measuredWords) measured.widths],
+            maxWidth: maxWidth,
+            wordGap: wordGap,
+          )
+        : null;
+
+    final layoutCursor = LyricWordLayoutCursor(
+      x: padding.left,
+      y: startY,
+      firstOnLine: true,
+    );
+    var globalCharIndex = 0;
+    for (int wordIndex = 0; wordIndex < measuredWords.length; wordIndex++) {
+      final measured = measuredWords[wordIndex];
+      if (measured.chars.isEmpty) continue;
+      final wordDurationSec = measured.durationSec;
+
+      if (breakPlan == null) {
+        if (!layoutCursor.firstOnLine &&
+            layoutCursor.x + measured.width > contentRight - 1.0) {
+          layoutCursor.x = padding.left;
+          layoutCursor.y += lineHeight;
+          layoutCursor.firstOnLine = true;
+          layoutCursor.visualLineCount++;
+        }
+
+        int animIndex = 0;
+        layoutTimedWordChars(
+          chars: measured.chars,
+          widths: measured.widths,
+          contentLeft: padding.left,
+          contentRight: contentRight,
+          lineHeight: lineHeight,
+          cursor: layoutCursor,
+          onPlace: (i, x, y) {
+            charInfos.add(
+              _CharInfo(
+                char: measured.chars[i],
+                x: x,
+                y: y,
+                width: measured.widths[i],
+                yLift: 0.0,
+                charProgress: 0.0,
+                wordProgress: 0.0,
+                effectProgress: 0.0,
+                wordIndex: wordIndex,
+                wordCharIndex: animIndex,
+                wordDurationSec: wordDurationSec,
+              ),
+            );
+            animIndex++;
+          },
+        );
+      } else {
+        int animIndex = 0;
+        for (int i = 0; i < measured.chars.length; i++) {
+          if (breakPlan.contains(globalCharIndex + i)) {
+            layoutCursor.x = padding.left;
+            layoutCursor.y += lineHeight;
+            layoutCursor.firstOnLine = true;
+            layoutCursor.visualLineCount++;
+          }
+          final char = measured.chars[i];
+          if (_isZeroWidth(char)) continue;
+          if (char == ' ' && layoutCursor.firstOnLine) continue;
+          if (char == ' ' &&
+              layoutCursor.x + measured.widths[i] > contentRight - 1.0) {
+            continue;
+          }
+          charInfos.add(
+            _CharInfo(
+              char: char,
+              x: layoutCursor.x,
+              y: layoutCursor.y,
+              width: measured.widths[i],
+              yLift: 0.0,
+              charProgress: 0.0,
+              wordProgress: 0.0,
+              effectProgress: 0.0,
+              wordIndex: wordIndex,
+              wordCharIndex: animIndex,
+              wordDurationSec: wordDurationSec,
+            ),
+          );
+          layoutCursor.x += measured.widths[i];
+          layoutCursor.firstOnLine = false;
+          animIndex++;
+        }
+      }
+      // 词间间距，匹配 Widget 路径的 SizedBox(width: primarySize * 0.12)
+      layoutCursor.x += wordGap;
+      globalCharIndex += measured.chars.length;
+    }
+    recycleTextPainter(measureTp);
+    final endY = layoutCursor.y + lineHeight;
+
+    // 视觉行分组与对齐只跟排版有关，和进度一起缓存
+    final groups = <_LineGroup>[];
+    _LineGroup? currentGroup;
+    for (final info in charInfos) {
+      if (currentGroup == null || info.y != currentGroup.y) {
+        currentGroup = _LineGroup(y: info.y, chars: []);
+        groups.add(currentGroup);
+      }
+      currentGroup.chars.add(info);
+    }
+
+    // ── Apply text alignment (per-line, matching Widget Wrap behavior) ───────
+    if (_effectiveTextAlign != LyricTextAlign.left) {
+      for (final group in groups) {
+        if (group.chars.isEmpty) continue;
+        var left = double.infinity;
+        var right = double.negativeInfinity;
+        for (final char in group.chars) {
+          if (char.x < left) left = char.x;
+          final charRight = char.x + char.width;
+          if (charRight > right) right = charRight;
+        }
+        final groupWidth = right - left;
+        final lineStartX = switch (_effectiveTextAlign) {
+          LyricTextAlign.center => padding.left + (maxWidth - groupWidth) / 2,
+          LyricTextAlign.right => padding.left + maxWidth - groupWidth,
+          LyricTextAlign.left => padding.left,
+        };
+        final offset = lineStartX - left;
+        for (int i = 0; i < group.chars.length; i++) {
+          final original = group.chars[i];
+          group.chars[i] = _CharInfo(
+            char: original.char,
+            x: original.x + offset,
+            y: original.y,
+            width: original.width,
+            yLift: original.yLift,
+            charProgress: original.charProgress,
+            wordProgress: original.wordProgress,
+            effectProgress: original.effectProgress,
+            wordIndex: original.wordIndex,
+            wordCharIndex: original.wordCharIndex,
+            wordDurationSec: original.wordDurationSec,
+          );
+        }
+      }
+      charInfos.clear();
+      for (final group in groups) {
+        charInfos.addAll(group.chars);
+      }
+    }
+
+    final words = <List<_WordPaintInfo>>[];
+    for (final group in groups) {
+      final groupWords = <_WordPaintInfo>[];
+      List<_CharInfo>? currentChars;
+      int? currentWordIndex;
+      void finishWord() {
+        final chars = currentChars;
+        if (chars == null || chars.isEmpty) return;
+        groupWords.add(
+          _WordPaintInfo(
+            chars: chars,
+            hasLift: false,
+            wordDurationSec: chars.first.wordDurationSec,
+          ),
+        );
+      }
+
+      for (final info in group.chars) {
+        if (currentChars == null || info.wordIndex != currentWordIndex) {
+          finishWord();
+          currentChars = <_CharInfo>[];
+          currentWordIndex = info.wordIndex;
+        }
+        currentChars.add(info);
+      }
+      finishWord();
+      words.add(groupWords);
+    }
+    final wordPlacedCounts = <int, int>{};
+    for (final info in charInfos) {
+      wordPlacedCounts[info.wordIndex] =
+          (wordPlacedCounts[info.wordIndex] ?? 0) + 1;
+    }
+    return _LineCharLayout(
+      charInfos,
+      groups,
+      words,
+      wordPlacedCounts,
+      endY,
+      wordTotalChars,
+    );
+  }
+
+  // 每帧只重算与时间相关的字段，字位坐标直接复用
+  void _applyCharProgress(
+    List<_CharInfo> charInfos,
+    _LineCharLayout layout,
+    SyncLyricLine syncLine,
+    LyricWordEffect Function(int wordIndex, double wordDurationSec) effectFor,
+  ) {
+    final words = syncLine.words;
+    final currentTimeMs = _highlightTimeMs(
+      syncLine,
+      words,
+      _effectiveCurrentTimeMs,
+    );
+    final realTimeMs = _effectiveCurrentTimeMs;
+    final verticalLift =
+        isMainVocalActive && config.liftStyle == LyricLiftStyle.vertical;
+    final liftGate = liftGateListenable?.value ?? 1.0;
+    var i = 0;
+    while (i < charInfos.length) {
+      final wordIndex = charInfos[i].wordIndex;
+      var end = i + 1;
+      while (end < charInfos.length && charInfos[end].wordIndex == wordIndex) {
+        end++;
+      }
+      final word = words[wordIndex];
+      final wordStartMs = word.start.inMilliseconds.toDouble();
+      final wordEndMs = wordStartMs + word.length.inMilliseconds.toDouble();
+      final wordDurationSec = word.length.inMilliseconds / 1000.0;
+      final wordProgress = _calcWordProgress(
+        currentTimeMs,
+        wordStartMs,
+        wordEndMs,
+      );
+      final realWordProgress = _calcWordProgress(
+        realTimeMs,
+        wordStartMs,
+        wordEndMs,
+      );
+      final wordEffect = effectFor(wordIndex, wordDurationSec);
+      final totalChars = layout.wordTotalChars[wordIndex];
+      // 上抬按“演唱单位”算：汉字/假名/谚文各一个，连续拉丁字母合成一个。
+      // 按字符数算的话，英文一个词里的每个字母都会各自起一根弹簧，
+      // 字母之间只差几十毫秒，整行看起来一直在抖。
+      final syllableCount = max(1, lyricSungUnitCount(word.content));
+      final softLift = lyricUsesSoftLift(word.content);
+      double? prevNonPunctLift;
+      var liftUnit = -1;
+      var inLatinRun = false;
+      double? prevNonPunctProgress;
+      double? prevNonPunctEffect;
+      for (var k = i; k < end; k++) {
+        final info = charInfos[k];
+        final computedProgress = lyricCharWaveProgress(
+          wordProgress: wordProgress,
+          charIndex: info.wordCharIndex,
+          charCount: totalChars,
+        );
+        final double charProgress;
+        final isPunctuation = _isPunctuation(info.char);
+        if (isPunctuation && prevNonPunctProgress != null) {
+          charProgress = prevNonPunctProgress;
+        } else {
+          charProgress = computedProgress;
+          if (!isPunctuation) {
+            prevNonPunctProgress = computedProgress;
+          }
+        }
+        final double effectProgress;
+        if (isPunctuation && prevNonPunctEffect != null) {
+          effectProgress = prevNonPunctEffect;
+        } else {
+          final realCharProgress = lyricCharWaveProgress(
+            wordProgress: realWordProgress,
+            charIndex: info.wordCharIndex,
+            charCount: totalChars,
+          );
+          effectProgress = wordEffect == LyricWordEffect.none
+              ? charProgress
+              : lyricCappedEffectProgress(
+                  warpedProgress: charProgress,
+                  realProgress: realCharProgress,
+                );
+          if (!isPunctuation) {
+            prevNonPunctEffect = effectProgress;
+          }
+        }
+        info.charProgress = charProgress;
+        info.wordProgress = wordProgress;
+        info.effectProgress = effectProgress;
+        if (verticalLift) {
+          if (!isPunctuation) {
+            if (_isCjkSungSyllable(info.char)) {
+              inLatinRun = false;
+              liftUnit++;
+            } else if (_isLatinLetter(info.char)) {
+              if (!inLatinRun) liftUnit++;
+              inLatinRun = true;
+            } else if (inLatinRun && _continuesLatinWord(info.char)) {
+              // 拉丁词里的连字符，留在同一个演唱单位里
+            } else {
+              inLatinRun = false;
+            }
+          }
+          if (isPunctuation && prevNonPunctLift != null) {
+            info.yLift = prevNonPunctLift;
+          } else {
+            final unit = liftUnit < 0 ? 0 : liftUnit;
+            info.yLift = lyricGatedLiftPx(
+              lyricVerticalCharLiftPx(
+                nowMs: currentTimeMs,
+                wordStartMs: wordStartMs,
+                wordDurationSec: wordDurationSec,
+                syllableIndex: unit,
+                syllableCount: syllableCount,
+                softLift: softLift,
+                liftPeak: config.liftPeak,
+              ),
+              liftGate,
+            );
+            if (!isPunctuation) {
+              prevNonPunctLift = info.yLift;
+            }
+          }
+        } else {
+          info.yLift = 0.0;
+        }
+      }
+      i = end;
+    }
+
+  }
+
   double _calcWordProgress(
     double currentMs,
     double wordStartMs,
@@ -2848,6 +3928,56 @@ class LyricsLinePainter extends CustomPainter {
     );
     tp.textDirection = TextDirection.ltr;
     tp.textAlign = textAlign;
+    return tp;
+  }
+
+  /// 翻译/罗马音段落：同样的文本、样式、宽度直接复用上一次的排版结果。
+  ///
+  /// 副轨文字在一行显示期间不会变，但主行逐字高亮每帧都会重画整行，
+  /// 之前每帧都要重排这几段（实测每帧 6 段、约 2.7ms），是 UI 线程最大的一笔。
+  TextPainter _obtainSubPainter({
+    required String text,
+    required Color color,
+    required double fontSize,
+    required FontWeight fontWeight,
+    required double letterSpacing,
+    required TextAlign textAlign,
+    required double maxWidth,
+  }) {
+    final style = _textStyle(
+      color: color,
+      fontSize: fontSize,
+      fontWeight: fontWeight,
+      letterSpacing: letterSpacing,
+      height: config.translationLineHeight(config.fontWeight),
+    );
+    final key = Object.hash(text, style, textAlign, maxWidth);
+    final cached = _subPaintCache[key];
+    if (cached != null &&
+        cached.text == text &&
+        cached.style == style &&
+        cached.textAlign == textAlign &&
+        cached.maxWidth == maxWidth) {
+      _subPaintCache.remove(key);
+      _subPaintCache[key] = cached;
+      return cached.painter;
+    }
+    final tp = obtainTextPainter();
+    tp.text = TextSpan(text: text, style: style);
+    tp.textDirection = TextDirection.ltr;
+    tp.textAlign = textAlign;
+    tp.layout(minWidth: maxWidth, maxWidth: maxWidth);
+    if (_subPaintCache.length >= _maxSubPaintCacheSize) {
+      final oldest = _subPaintCache.keys.first;
+      _subPaintCache.remove(oldest)?.painter.dispose();
+    }
+    _subPaintCache[key] = _SubPaintEntry(
+      text,
+      style,
+      textAlign,
+      maxWidth,
+      tp,
+    );
     return tp;
   }
 
@@ -2989,7 +4119,7 @@ class LyricsLinePainter extends CustomPainter {
         height: config.primaryLineHeight(),
         fontVariations: lyricWeightVariations(family, fontWeight.value),
       );
-      final zhMode = LyricViewController.instance.zhConversionMode;
+      final zhMode = AppSettings.instance.zhConversionMode;
       final convertedChars = <String>[];
       final charWidths = <double>[];
       for (final word in syncLine.words) {
