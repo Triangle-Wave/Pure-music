@@ -6,7 +6,7 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `active_jobs`, `analyze_with_cache`, `get`, `insert`, `memory_cache`
+// These functions are ignored because they are not marked as `pub`: `active_jobs`, `analyze_with_cache`, `get`, `insert`, `memory_cache`, `profile_cache_stats_json`, `profile_cache_stats`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `MemoryProfileCache`, `MemoryProfile`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
 
@@ -102,3 +102,9 @@ bool acknowledgeNativeSmartTransition({required BigInt transitionId}) => RustLib
 
 String smartTransitionDiagnosticsJson() => RustLib.instance.api
     .crateApiSmartTransitionSmartTransitionDiagnosticsJson();
+
+// Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<ProfileCacheStats>>
+abstract class ProfileCacheStats implements RustOpaqueInterface {
+  static Future<ProfileCacheStats> default_() =>
+      RustLib.instance.api.crateApiSmartTransitionProfileCacheStatsDefault();
+}
