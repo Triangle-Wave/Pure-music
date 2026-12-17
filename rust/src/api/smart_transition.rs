@@ -214,6 +214,7 @@ pub fn smart_transition_diagnostics_json() -> String {
 
 /// 缓存计数：内存命中 / SQLite 命中 / 未命中，供诊断 JSON 输出。
 #[derive(Default)]
+#[frb(ignore)]
 struct ProfileCacheStats {
     memory_hits: AtomicU64,
     sqlite_hits: AtomicU64,
