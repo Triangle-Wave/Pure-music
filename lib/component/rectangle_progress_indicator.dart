@@ -200,10 +200,6 @@ class _RectangleProgressIndicatorState
     });
   }
 
-  void _onWindowFramesChanged() {
-    _syncTimer();
-  }
-
   /// 歌曲变化：拖拽中切歌则取消拖拽，随后同步新歌的真实进度。
   void _onNowPlayingChanged() {
     if (_dragFraction != null) {
