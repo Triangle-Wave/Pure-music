@@ -41,11 +41,12 @@ List<int> toIntList(Iterable<int> values) => List<int>.from(values);
 
 void playAudio(AudioLibrary library, Audio audio) {
   final audioIndex = library.audioCollection.indexOf(audio);
-  if (audioIndex < 0) return;
-  PlayService.instance.playbackService.play(
-    audioIndex,
-    library.audioCollection,
-  );
+  if (audioIndex >= 0) {
+    PlayService.instance.playbackService.play(
+      audioIndex,
+      library.audioCollection,
+    );
+  }
 }
 
 class NamedPlayStat {

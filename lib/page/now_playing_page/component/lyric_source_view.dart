@@ -30,8 +30,19 @@ LyricSourceType _lyricSourceTypeFromResultSource(ResultSource source) {
   };
 }
 
-bool _isSavedLyricResult(String audioPath, SongSearchResult result) {
+/// 单曲实际生效的歌词源；在线源被关掉后视为没有覆盖（跟随全局）。
+LyricSource? effectiveSavedLyricSource(String audioPath) {
   final saved = lyricSources[audioPath];
+  if (saved == null) return null;
+  if (saved.source != LyricSourceType.local &&
+      !AppSettings.instance.isOnlineLyricSourceAvailable(saved.source)) {
+    return null;
+  }
+  return saved;
+}
+
+bool _isSavedLyricResult(String audioPath, SongSearchResult result) {
+  final saved = effectiveSavedLyricSource(audioPath);
   if (saved == null ||
       saved.source != _lyricSourceTypeFromResultSource(result.source)) {
     return false;
@@ -231,6 +242,29 @@ class _ManualLyricSearchDialogState extends State<ManualLyricSearchDialog> {
   static String _cacheKey(String query, ResultSource source, [int page = 1]) =>
       '${source.index}|$query|$page';
 
+  /// 手动搜索只列出可用的源（自动 + 仅手动），关闭的不出现。
+  static List<ResultSource> get _manualSearchSources {
+    final result = <ResultSource>[];
+    for (final type in AppSettings.instance.searchableOnlineLyricSourcesInOrder) {
+      final source = switch (type) {
+        LyricSourceType.qq => ResultSource.qq,
+        LyricSourceType.ne => ResultSource.ne,
+        LyricSourceType.kugou => ResultSource.kugou,
+        LyricSourceType.amll => ResultSource.amll,
+        LyricSourceType.local => null,
+      };
+      if (source != null && !result.contains(source)) result.add(source);
+    }
+    return result;
+  }
+
+  static String _sourceLabel(ResultSource source) => switch (source) {
+    ResultSource.qq => 'QQ',
+    ResultSource.ne => '网易',
+    ResultSource.kugou => '酷狗',
+    ResultSource.amll => 'AMLL',
+  };
+
   @override
   void initState() {
     super.initState();
@@ -239,7 +273,11 @@ class _ManualLyricSearchDialogState extends State<ManualLyricSearchDialog> {
         : widget.audio.title;
     _searchController.text = searchQuery;
     _searchFocusNode.addListener(_onSearchFocusChanged);
-    _searchActiveSource();
+    final available = _manualSearchSources;
+    if (available.isNotEmpty && !available.contains(_activeSource)) {
+      _activeSource = available.first;
+    }
+    if (available.isNotEmpty) _searchActiveSource();
     // 监听切歌：歌曲切换后自动关闭弹窗
     PlayService.instance.playbackService.nowPlayingNotifier.addListener(
       _onNowPlayingChanged,
@@ -719,6 +757,7 @@ class _ManualLyricSearchDialogState extends State<ManualLyricSearchDialog> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final searchSources = _manualSearchSources;
 
     return Dialog(
       shape: RoundedRectangleBorder(borderRadius: AppRadius.mdCircular),
@@ -791,24 +830,31 @@ class _ManualLyricSearchDialogState extends State<ManualLyricSearchDialog> {
                 ],
               ),
               const SizedBox(height: 12),
-              Row(
-                children: [
-                  _buildTab(ResultSource.qq, 'QQ'),
-                  const SizedBox(width: 8),
-                  _buildTab(ResultSource.ne, '网易'),
-                  const SizedBox(width: 8),
-                  _buildTab(ResultSource.kugou, '酷狗'),
-                  const SizedBox(width: 8),
-                  _buildTab(ResultSource.amll, 'AMLL'),
-                ],
-              ),
+              if (searchSources.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 12),
+                  child: Text('没有可用的在线歌词源，请到 设置 → 歌词 里开启'),
+                )
+              else
+                Row(
+                  children: [
+                    for (var i = 0; i < searchSources.length; i++) ...[
+                      if (i > 0) const SizedBox(width: 8),
+                      _buildTab(
+                        searchSources[i],
+                        _sourceLabel(searchSources[i]),
+                      ),
+                    ],
+                  ],
+                ),
               const SizedBox(height: 8),
-              SizedBox(
-                height: 300,
-                child: _isSearching
-                    ? const Center(child: CircularProgressIndicator())
-                    : _buildSourceContent(_activeSource),
-              ),
+              if (searchSources.isNotEmpty)
+                SizedBox(
+                  height: 300,
+                  child: _isSearching
+                      ? const Center(child: CircularProgressIndicator())
+                      : _buildSourceContent(_activeSource),
+                ),
             ],
           ),
         ),
@@ -844,7 +890,7 @@ class SetLyricSourceBtn extends StatelessWidget {
               ? lyricService.activeLyricSourceType
               : (nowPlaying == null
                     ? null
-                    : lyricSources[nowPlaying.path]?.source);
+                    : effectiveSavedLyricSource(nowPlaying.path)?.source);
           final isExternal = snapshot.connectionState == ConnectionState.done
               ? lyricService.activeLocalIsExternal
               : null;
@@ -946,6 +992,7 @@ class _SetLyricSourceDialogState extends State<SetLyricSourceDialog> {
   String? _applyingCandidateId;
   bool _isApplyingLocal = false;
   bool _isRefreshingCandidates = false;
+  final Set<int> _neTypeRequests = {};
 
   bool get _isBusy =>
       _applyingResult != null ||
@@ -958,31 +1005,13 @@ class _SetLyricSourceDialogState extends State<SetLyricSourceDialog> {
     super.initState();
     final lyricService = PlayService.instance.lyricService;
     unawaited(lyricService.loadCachedLyricCandidates());
-    _searchFuture = lyricService.lyricCandidates.isNotEmpty
-        ? Future.value(const <SongSearchResult>[])
-        : uniSearch(widget.audio)
-              .timeout(
-                const Duration(seconds: 20),
-                onTimeout: () {
-                  log.app.warn(
-                    'legacy',
-                    'SetLyricSourceDialog uniSearch timeout',
-                  );
-                  return [];
-                },
-              )
-              .then((results) {
-                _results = results;
-                for (int i = 0; i < results.length; i++) {
-                  final r = results[i];
-                  if (r.source == ResultSource.ne &&
-                      r.lyricType == null &&
-                      r.neSongId != null) {
-                    _confirmNeLyricType(results, i);
-                  }
-                }
-                return results;
-              });
+    if (lyricService.lyricCandidates.isNotEmpty) {
+      // 已有候选时先展示缓存，后台再按当前启用的歌词源补搜一次。
+      _searchFuture = Future.value(const <SongSearchResult>[]);
+      unawaited(_refreshFromSources());
+    } else {
+      _searchFuture = _refreshFromSources();
+    }
     // 监听切歌：歌曲切换后自动关闭弹窗
     PlayService.instance.playbackService.nowPlayingNotifier.addListener(
       _onNowPlayingChanged,
@@ -1002,6 +1031,18 @@ class _SetLyricSourceDialogState extends State<SetLyricSourceDialog> {
     final nowPlaying = PlayService.instance.playbackService.nowPlaying;
     if (nowPlaying == null || nowPlaying.path != widget.audio.path) {
       Navigator.of(context).pop();
+    }
+  }
+
+  void _confirmNeLyricTypes(List<SongSearchResult> results) {
+    for (int i = 0; i < results.length; i++) {
+      final r = results[i];
+      if (r.source == ResultSource.ne &&
+          r.lyricType == null &&
+          r.neSongId != null &&
+          _neTypeRequests.add(r.neSongId!)) {
+        _confirmNeLyricType(results, i);
+      }
     }
   }
 
@@ -1058,6 +1099,34 @@ class _SetLyricSourceDialogState extends State<SetLyricSourceDialog> {
     } finally {
       if (mounted) setState(() => _applyingResult = null);
     }
+  }
+
+  /// 按当前启用的在线歌词源搜一轮，边搜边把已有结果推给列表。
+  Future<List<SongSearchResult>> _refreshFromSources() {
+    final sources = AppSettings.instance.searchableOnlineLyricSourcesInOrder
+        .toSet();
+    return uniSearch(
+      widget.audio,
+      lyricSources: sources,
+      onProgress: (results) {
+        if (!mounted) return;
+        setState(() => _results = results);
+        _confirmNeLyricTypes(results);
+      },
+      isCancelled: () => !mounted,
+    )
+        .timeout(
+          const Duration(seconds: 20),
+          onTimeout: () {
+            log.app.warn('legacy', 'SetLyricSourceDialog uniSearch timeout');
+            return _results ?? const <SongSearchResult>[];
+          },
+        )
+        .then((results) {
+          _results ??= results;
+          _confirmNeLyricTypes(results);
+          return results;
+        });
   }
 
   Future<void> _selectCandidate(LyricCandidate candidate) async {
@@ -1321,10 +1390,36 @@ class _SetLyricSourceDialogState extends State<SetLyricSourceDialog> {
     );
   }
 
+  Future<void> _followGlobal() async {
+    if (_applyingResult != null || _isApplyingLocal) return;
+    setState(() => _isApplyingLocal = true);
+    try {
+      await removeLyricSource(widget.audio.path);
+      if (!mounted) return;
+      final nowPlaying = PlayService.instance.playbackService.nowPlaying;
+      if (nowPlaying == null || nowPlaying.path != widget.audio.path) return;
+      PlayService.instance.lyricService.updateLyric();
+      Navigator.pop(context);
+    } catch (error, trace) {
+      log.app.warn(
+        'legacy',
+        'Reset lyric source failed: $error',
+        stackTrace: trace,
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('恢复全局歌词源失败')));
+      }
+    } finally {
+      if (mounted) setState(() => _isApplyingLocal = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final savedSource = lyricSources[widget.audio.path];
+    final savedSource = effectiveSavedLyricSource(widget.audio.path);
     final selectedLocalPath = savedSource?.source == LyricSourceType.local
         ? savedSource?.localLyricPath
         : null;
@@ -1410,8 +1505,34 @@ class _SetLyricSourceDialogState extends State<SetLyricSourceDialog> {
                 ),
                 clipBehavior: Clip.hardEdge,
                 child: ListTile(
+                  leading: const Icon(Symbols.tune),
+                  title: const Text('跟随全局'),
+                  subtitle: const Text('按设置里的歌词匹配方式自动选源'),
+                  selected: savedSource == null,
+                  selectedTileColor: scheme.secondaryContainer.withValues(
+                    alpha: 0.5,
+                  ),
+                  selectedColor: scheme.onSecondaryContainer,
+                  trailing: savedSource == null
+                      ? const Icon(Symbols.check)
+                      : null,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: AppRadius.smCircular,
+                  ),
+                  onTap: localActionsEnabled && savedSource != null
+                      ? _followGlobal
+                      : null,
+                ),
+              ),
+              Material(
+                type: MaterialType.transparency,
+                shape: RoundedRectangleBorder(
+                  borderRadius: AppRadius.smCircular,
+                ),
+                clipBehavior: Clip.hardEdge,
+                child: ListTile(
                   leading: const Icon(Symbols.restart_alt),
-                  title: const Text('自动匹配外置 / 内嵌'),
+                  title: const Text('只用本地 / 内嵌'),
                   selected: isAutomaticLocalSelected,
                   selectedTileColor: scheme.secondaryContainer.withValues(
                     alpha: 0.5,
@@ -1436,23 +1557,28 @@ class _SetLyricSourceDialogState extends State<SetLyricSourceDialog> {
                 child: FutureBuilder<List<SongSearchResult>>(
                   future: _searchFuture,
                   builder: (context, snapshot) {
-                    if (snapshot.connectionState == ConnectionState.waiting) {
-                      return const Center(
-                        child: SizedBox(
-                          width: 24,
-                          height: 24,
-                          child: CircularProgressIndicator(),
-                        ),
-                      );
-                    }
-                    if (snapshot.hasError ||
-                        snapshot.data == null ||
-                        snapshot.data!.isEmpty) {
+                    final results = _results ?? snapshot.data;
+                    final waiting =
+                        snapshot.connectionState == ConnectionState.waiting;
+                    if (results == null || results.isEmpty) {
+                      if (waiting) {
+                        return const Center(
+                          child: SizedBox(
+                            width: 24,
+                            height: 24,
+                            child: CircularProgressIndicator(),
+                          ),
+                        );
+                      }
                       final hasCandidates = PlayService
                           .instance
                           .lyricService
                           .lyricCandidates
                           .isNotEmpty;
+                      final noSources = AppSettings
+                          .instance
+                          .searchableOnlineLyricSourcesInOrder
+                          .isEmpty;
                       return Center(
                         child: Padding(
                           padding: const EdgeInsets.all(16.0),
@@ -1462,7 +1588,11 @@ class _SetLyricSourceDialogState extends State<SetLyricSourceDialog> {
                               Text(
                                 snapshot.hasError
                                     ? '搜索失败'
-                                    : (hasCandidates ? '已缓存歌词候选' : '未找到在线歌词'),
+                                    : hasCandidates
+                                    ? '已缓存歌词候选'
+                                    : noSources
+                                    ? '没有可用的在线歌词源'
+                                    : '未找到在线歌词',
                                 style: TextStyle(
                                   color: scheme.onSurfaceVariant,
                                 ),
@@ -1471,6 +1601,8 @@ class _SetLyricSourceDialogState extends State<SetLyricSourceDialog> {
                               Text(
                                 hasCandidates
                                     ? '可在上方候选列表切换'
+                                    : noSources
+                                    ? '到 设置 → 歌词 里开启在线歌词源'
                                     : '试试点击右上角 🔍 手动搜索',
                                 style: TextStyle(
                                   color: scheme.onSurfaceVariant.withValues(
@@ -1484,28 +1616,10 @@ class _SetLyricSourceDialogState extends State<SetLyricSourceDialog> {
                         ),
                       );
                     }
-                    final results = _results ?? snapshot.data!;
-                    final showManualHint = results.isEmpty;
                     return ListView.builder(
                       shrinkWrap: true,
-                      itemCount: results.length + (showManualHint ? 1 : 0),
+                      itemCount: results.length,
                       itemBuilder: (context, i) {
-                        if (showManualHint && i == results.length) {
-                          return Center(
-                            child: Padding(
-                              padding: const EdgeInsets.only(top: 12),
-                              child: Text(
-                                '试试手动搜索',
-                                style: TextStyle(
-                                  fontSize: AppType.body,
-                                  color: scheme.onSurfaceVariant.withValues(
-                                    alpha: 0.6,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          );
-                        }
                         return _SearchResultItem(
                           audio: widget.audio,
                           searchResult: results[i],

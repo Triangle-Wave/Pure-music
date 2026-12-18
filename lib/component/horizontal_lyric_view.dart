@@ -332,7 +332,24 @@ class _LyricHorizontalScrollAreaState extends State<_LyricHorizontalScrollArea>
     _applyLyricLineUpdate(update, preferForward: preferUpcoming);
   }
 
+  void _stopPositionResyncWindow() {
+    _positionResyncTimer?.cancel();
+    _positionResyncTimer = null;
+    _positionResyncStopTimer?.cancel();
+    _positionResyncStopTimer = null;
+  }
+
+  /// 定时器不吃 TickerMode：最小化/托盘靠 framesEnabled，整窗被盖住靠
+  /// backgroundIdle，两条都要认。
+  bool get _windowTickersEnabled =>
+      WindowRenderGate.instance.framesEnabled.value &&
+      !WindowRenderGate.instance.backgroundIdle.value;
+
   void _startPositionResyncWindow() {
+    if (!_windowTickersEnabled) {
+      _stopPositionResyncWindow();
+      return;
+    }
     _positionResyncTimer ??= Timer.periodic(
       const Duration(milliseconds: 250),
       (_) => _resyncFromPositionTick(playbackService.position),
@@ -352,7 +369,7 @@ class _LyricHorizontalScrollAreaState extends State<_LyricHorizontalScrollArea>
 
   void _resyncFromPositionTick(double position) {
     if (!shouldAcceptLyricUiUpdate(
-      windowFramesEnabled: WindowRenderGate.instance.shouldRender,
+      windowFramesEnabled: _windowTickersEnabled,
     )) {
       return;
     }
@@ -369,6 +386,10 @@ class _LyricHorizontalScrollAreaState extends State<_LyricHorizontalScrollArea>
   }
 
   void _onWindowFramesEnabled() {
+    if (!_windowTickersEnabled) {
+      _stopPositionResyncWindow();
+      return;
+    }
     if (!shouldAcceptLyricUiUpdate(
       windowFramesEnabled: WindowRenderGate.instance.shouldRender,
     )) {
@@ -377,6 +398,7 @@ class _LyricHorizontalScrollAreaState extends State<_LyricHorizontalScrollArea>
     if (!mounted) return;
     lyricService.forceEmitCurrentLine();
     _syncToPlaybackPosition(preferUpcoming: true);
+    _startPositionResyncWindow();
   }
 
   void _applyLyricLineUpdate(
@@ -467,6 +489,9 @@ class _LyricHorizontalScrollAreaState extends State<_LyricHorizontalScrollArea>
       _applyLyricLineUpdate(update, preferForward: false);
     });
     WindowRenderGate.instance.framesEnabled.addListener(_onWindowFramesEnabled);
+    WindowRenderGate.instance.backgroundIdle.addListener(
+      _onWindowFramesEnabled,
+    );
     _playbackResyncListener = _queuePlaybackResync;
     playbackService.positionSyncNotifier.addListener(_playbackResyncListener);
     _startPositionResyncWindow();
@@ -503,7 +528,7 @@ class _LyricHorizontalScrollAreaState extends State<_LyricHorizontalScrollArea>
 
   void _queuePlaybackResync() {
     if (!shouldAcceptLyricUiUpdate(
-      windowFramesEnabled: WindowRenderGate.instance.shouldRender,
+      windowFramesEnabled: _windowTickersEnabled,
     )) {
       return;
     }
@@ -616,6 +641,9 @@ class _LyricHorizontalScrollAreaState extends State<_LyricHorizontalScrollArea>
     routeVisibilityObserver.unsubscribe(this);
     lyricLineStreamSubscription.cancel();
     WindowRenderGate.instance.framesEnabled.removeListener(
+      _onWindowFramesEnabled,
+    );
+    WindowRenderGate.instance.backgroundIdle.removeListener(
       _onWindowFramesEnabled,
     );
     playbackService.positionSyncNotifier.removeListener(

@@ -1094,6 +1094,19 @@ class AudioLibrary {
         return;
       }
 
+      if (!File(indexPath).existsSync()) {
+        // 既没有 SQLite 索引也没有 JSON 索引：全新配置。
+        // 当成空库继续启动，否则会卡在「音乐库读取失败」。
+        log.library.info('legacy', '本地索引不存在，按空库启动');
+        await _installLoadedFolders(
+          const <AudioFolder>[],
+          pageCacheSourcePath: indexPath,
+          pageCachePath: pageCachePath,
+          objectBatchSize: objectBatchSize,
+        );
+        return;
+      }
+
       await _initFromJsonIndex(
         indexPath: indexPath,
         pageCachePath: pageCachePath,
@@ -1190,6 +1203,18 @@ class AudioLibrary {
       );
       if (!File(p.join(supportPath, 'library.sqlite')).existsSync()) {
         return false;
+      }
+      if (!File(indexPath).existsSync()) {
+        // 没有 JSON 索引可回退（库文件是空壳：只有表结构没有签名）。
+        // 按空库启动。
+        log.library.info('legacy', 'SQLite 索引为空且无 JSON 索引，按空库启动');
+        await _installLoadedFolders(
+          const <AudioFolder>[],
+          pageCacheSourcePath: indexPath,
+          pageCachePath: pageCachePath,
+          objectBatchSize: objectBatchSize,
+        );
+        return true;
       }
       try {
         final hidden = await library_db.readHiddenAudios(
@@ -2762,6 +2787,10 @@ class AudioLibrary {
     }
   }
 
+  /// 当前正在播放的曲目路径，没有播放时为空。
+  String? get currentPlayingPath =>
+      PlayService.existingPlaybackService?.nowPlaying?.path;
+
   /// 只清理一段时间内未被访问过的"冷"封面，保护当前播放歌曲
   void evictStaleCoverBytes() {
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -2792,7 +2821,7 @@ class AudioLibrary {
     }
   }
 
-  /// Evict retained Audio cover providers except the currently playing track.
+  /// 释放除当前播放曲目外的所有封面缓存。
   void evictAllCoversExcept(
     String? playingPathOrFilePath, {
     bool includeCollectionCovers = false,
@@ -2807,26 +2836,32 @@ class AudioLibrary {
     for (final path in activePaths) {
       if (path == playingPath) continue;
       final audio = audioByPath(path);
-      if (audio == null) {
-        _coverCachePaths.remove(path);
-        continue;
+      if (audio != null) {
+        if (audio.evictCoverCache()) evicted++;
+      } else {
+        CoverImageCache.instance.evictPath(path);
       }
-      if (audio.evictCoverCacheIfPresent()) evicted++;
+      _smallCoverOrder.remove(path);
+      _coverCachePaths.remove(path);
     }
     if (includeCollectionCovers) {
       for (final artist in artistCollection.values) {
-        if (artist.primaryPath == playingFilePath) continue;
+        final path = artist.primaryPath;
+        if (playingFilePath != null && path == playingFilePath) continue;
         if (artist.evictPictureCache()) evicted++;
+        if (path != null) CoverImageCache.instance.evictPath(path);
       }
       for (final album in albumCollection.values) {
-        if (album.primaryPath == playingFilePath) continue;
+        final path = album.primaryPath;
+        if (playingFilePath != null && path == playingFilePath) continue;
         if (album.evictCoverCache()) evicted++;
+        if (path != null) CoverImageCache.instance.evictPath(path);
       }
     }
     if (evicted > 0) {
       log.memory.debug(
         'legacy',
-        '[mem] evicted $evicted covers on song change',
+        '[mem] evicted $evicted retained covers',
       );
     }
   }
@@ -4051,29 +4086,17 @@ class Audio {
   ImageProvider? get cachedLargeCover => _largeCoverImage?.target;
 
   /// Evict cover cache only when this Audio actually retains one.
-  bool evictCoverCacheIfPresent() {
-    if (_coverImage?.target == null &&
-        _mediumCoverImage?.target == null &&
-        _largeCoverImage?.target == null &&
-        _smallCoverBytes == null) {
-      return false;
-    }
-    evictCoverCache();
-    return true;
-  }
+  bool evictCoverCacheIfPresent() => evictCoverCache();
 
-  bool _releaseRetainedCoverCache() {
-    if (_coverImage?.target == null &&
-        _mediumCoverImage?.target == null &&
-        _largeCoverImage?.target == null &&
-        _smallCoverBytes == null) {
-      return false;
-    }
-    evictCoverCache();
-    return true;
-  }
+  bool _releaseRetainedCoverCache() => evictCoverCache();
 
-  void evictCoverCache() {
+  /// 清掉这首曲目保留的封面并返回之前是否真的持有。
+  bool evictCoverCache() {
+    final retained =
+        _coverImage?.target != null ||
+        _mediumCoverImage?.target != null ||
+        _largeCoverImage?.target != null ||
+        _smallCoverBytes != null;
     _coverCacheGeneration++;
     final coverImage = _coverImage?.target;
     final mediumCoverImage = _mediumCoverImage?.target;
@@ -4090,6 +4113,7 @@ class Audio {
     if (coverImage != null) unawaited(coverImage.evict());
     if (mediumCoverImage != null) unawaited(mediumCoverImage.evict());
     if (largeCoverImage != null) unawaited(largeCoverImage.evict());
+    return retained;
   }
 
   void _unregisterCoverCacheIfEmpty() {
@@ -4169,6 +4193,22 @@ class Artist {
   String name;
   int _collectionGeneration = 0;
   int _libraryIndex = -1;
+
+  String? _searchName;
+  String? _searchNormalized;
+  String? _searchPinyin;
+
+  /// 搜索用，按当前名字懒缓存，名字变了自动失效。
+  bool matchesSearchQuery(String queryInLowerCase) {
+    final currentName = name;
+    if (_searchName != currentName) {
+      _searchName = currentName;
+      _searchNormalized = normalizedSearchQuery(currentName).toLowerCase();
+      _searchPinyin = currentName.getPinyinInitials().toLowerCase();
+    }
+    return _searchNormalized!.contains(queryInLowerCase) ||
+        _searchPinyin!.contains(queryInLowerCase);
+  }
 
   /// 所有专辑
   Map<String, Album> albumsMap = {};
@@ -4326,6 +4366,22 @@ class Album {
 
   /// 多图聚合结果的缓存时长。
   static const Duration _artworksCacheTtl = Duration(seconds: 60);
+
+  String? _searchName;
+  String? _searchNormalized;
+  String? _searchPinyin;
+
+  /// 搜索用，按当前名字懒缓存，名字变了自动失效。
+  bool matchesSearchQuery(String queryInLowerCase) {
+    final currentName = name;
+    if (_searchName != currentName) {
+      _searchName = currentName;
+      _searchNormalized = normalizedSearchQuery(currentName).toLowerCase();
+      _searchPinyin = currentName.getPinyinInitials().toLowerCase();
+    }
+    return _searchNormalized!.contains(queryInLowerCase) ||
+        _searchPinyin!.contains(queryInLowerCase);
+  }
 
   /// 参与的艺术家
   Map<String, Artist> artistsMap = {};

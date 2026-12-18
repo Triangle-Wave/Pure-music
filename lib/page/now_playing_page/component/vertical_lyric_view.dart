@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:io' show Platform;
 import 'dart:math';
 
 import 'package:pure_music/core/app_fonts.dart';
@@ -32,6 +33,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:provider/provider.dart';
+import 'package:pure_music/core/perf_probe.dart';
 
 const _opacityBase = 0.88;
 const _opacityMinClamp = 0.30;
@@ -43,6 +45,51 @@ const _shaderFadeOutWithBlur = 0.80;
 const _shaderFadeOutWithoutBlur = 0.95;
 const _lyricOffsetCacheCapacity = 6;
 
+// 行距→透明度/错峰延迟只与行距有关，预生成查表，行切换时不再逐行 pow。
+const _distanceTableSize = 64;
+
+final List<double> _distanceOpacityTable = List<double>.generate(
+  _distanceTableSize,
+  (d) => d == 0
+      ? 1.0
+      : pow(_opacityBase, d).toDouble().clamp(
+          _opacityMinClamp,
+          _opacityMaxClamp,
+        ).toDouble(),
+);
+
+final List<Duration> _smoothStaggerDelayTable = List<Duration>.generate(
+  _distanceTableSize,
+  (d) => Duration(
+    milliseconds: (30 * (d + 1) * (5 + d) ~/ 5).clamp(0, _staggerMaxMs),
+  ),
+);
+
+int _distanceIndex(int dist) =>
+    dist < _distanceTableSize ? dist : _distanceTableSize - 1;
+
+double _distanceOpacity(int dist) => _distanceOpacityTable[_distanceIndex(dist)];
+
+Duration _smoothStaggerDelay(int dist) =>
+    _smoothStaggerDelayTable[_distanceIndex(dist)];
+
+/// 逐字高亮 60fps 足够：窗口不再每个 vsync 都出帧，高刷屏省一半以上合成。
+@visibleForTesting
+const lyricLineFrameInterval = Duration(milliseconds: 16);
+
+/// 歌词位置跟随 vsync：位置每帧都前进，144Hz 屏上步长约 6.9ms，
+/// 不会出现 16ms 定时器那种可见台阶。
+/// 紧急回退：设置 PURE_MUSIC_EXPERIMENT_LYRIC_VSYNC=0 走 16ms Timer 旧路径。
+final bool _lyricVsyncExperiment =
+    Platform.environment['PURE_MUSIC_EXPERIMENT_LYRIC_VSYNC'] != '0';
+final Duration _lyricVsyncInterval = Duration(
+  milliseconds:
+      int.tryParse(
+        Platform.environment['PURE_MUSIC_EXPERIMENT_LYRIC_VSYNC_MS'] ?? '',
+      ) ??
+      6,
+);
+
 bool alwaysShowLyricViewControls = false;
 
 bool shouldForceLyricScrollForPositionSync(
@@ -51,6 +98,14 @@ bool shouldForceLyricScrollForPositionSync(
 }) {
   // 播放中的位置校准不能强行跟唱，否则用户翻歌词会被立刻拽回当前句。
   return needsInitialScroll;
+}
+
+@visibleForTesting
+bool shouldRunLyricPositionResyncTimer({
+  required bool windowFramesEnabled,
+  required bool disposed,
+}) {
+  return windowFramesEnabled && !disposed;
 }
 
 bool shouldIgnoreLyricFollowWhileUserScrolling({
@@ -163,17 +218,6 @@ double lyricFollowScrollOffset({
   return currentOffset + (toPoint - fromPoint);
 }
 
-/// 往下一句时，滚动位置不能比出发时更小，否则整列会先被拽下去。
-double lyricScrollOffsetWithoutRetreat({
-  required double from,
-  required double candidate,
-  required bool advancing,
-}) {
-  if (advancing && candidate < from) return from;
-  if (!advancing && candidate > from) return from;
-  return candidate;
-}
-
 /// 弹簧切行只按缓存行距跳，避开切句时行高还在变把补偿拉大。
 double lyricStaggerScrollTarget({
   required double currentOffset,
@@ -196,6 +240,17 @@ double lyricStaggerScrollTarget({
     fromIndex: fromIndex,
     toIndex: toIndex,
   );
+}
+
+/// 往下一句时，滚动位置不能比出发时更小，否则整列会先被拽下去。
+double lyricScrollOffsetWithoutRetreat({
+  required double from,
+  required double candidate,
+  required bool advancing,
+}) {
+  if (advancing && candidate < from) return from;
+  if (!advancing && candidate > from) return from;
+  return candidate;
 }
 
 const lyricScrollSettlePx = 2.0;
@@ -499,6 +554,7 @@ class _VerticalLyricViewState extends State<VerticalLyricView>
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    PerfProbe.countBuild('VerticalLyricView');
     const loadingWidget = Center(
       child: SizedBox(
         width: 24,
@@ -627,8 +683,12 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
   final lyricService = PlayService.instance.lyricService;
   final _userScrollTracker = LyricUserScrollTracker();
   late final ValueNotifier<double> _sharedLyricPositionMs;
+  Timer? _sharedLyricPositionTimer;
   Ticker? _sharedLyricPositionTicker;
+  Duration? _sharedLyricLastPaint;
+  final Stopwatch _sharedLyricClock = Stopwatch();
   Duration _sharedLyricLastTick = Duration.zero;
+  // 逐字高亮 60fps 足够，高刷屏上不必每帧都去取播放位置
   bool _resumeSharedLyricFromFrozen = false;
   bool? _tickerModeEnabled;
   late StreamSubscription<LyricLineUpdate> lyricLineStreamSubscription;
@@ -644,6 +704,8 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
   Timer? _ensureVisibleTimer;
   Timer? _userScrollHoldTimer;
   Timer? _sizeChangeTimer;
+  /// 窗口宽高变化后等布局稳定再回锚当前句；拖动改窗口时逐帧回锚会抖。
+  bool _viewportAnchorPending = false;
   Timer? _idleCleanupTimer;
   bool _didIdleCleanup = false;
   LyricScrollState _scrollState = LyricScrollState.idle;
@@ -696,6 +758,9 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
   final Map<int, GlobalKey> _lineKeys = {};
   static const int _lineKeyRetainRadius = 80;
 
+  Lyric? _highlightDeadlineLyric;
+  final Map<int, double?> _highlightDeadlineCache = {};
+
   GlobalKey _keyForLine(int index) {
     // 切句时不能把已建行的 key 拿掉，否则上面的行会拆掉重建，整列先往下跳。
     return _lineKeys[index] ??= GlobalKey();
@@ -720,8 +785,11 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
   List<double>? _cachedHeights;
   List<double>? _cachedBackgroundVocalHeights;
   double _cachedMaxWidth = 0.0;
+  /// 当前 [_cachedOffsets] 是按多宽量出来的；窗口变宽后要和 [_cachedMaxWidth] 对上才敢回锚。
+  double _offsetsComputedWidth = 0.0;
   double _cachedViewportHeight = 0.0;
   String? _cachedLyricFontFamily;
+  LyricRenderConfig? _cachedRenderConfig;
 
   @override
   void initState() {
@@ -743,6 +811,9 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
       _updateNextLyricLine,
     );
     WindowRenderGate.instance.framesEnabled.addListener(_onWindowFramesEnabled);
+    WindowRenderGate.instance.backgroundIdle.addListener(
+      _onWindowFramesEnabled,
+    );
     _contentResyncListener = _queueContentResync;
     _positionResyncListener = _queuePositionResync;
     playbackService.nowPlayingNotifier.addListener(_contentResyncListener);
@@ -766,26 +837,65 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
   bool get _needsSharedLyricPosition =>
       widget.lyric.isWordByWord && widget.lyric.lines.isNotEmpty;
 
+  /// 定时器不吃 TickerMode：最小化/托盘靠 framesEnabled，整窗被盖住靠
+  /// backgroundIdle，两条都要认。
+  bool get _windowTickersEnabled {
+    final gate = WindowRenderGate.instance;
+    return gate.framesEnabled.value && !gate.backgroundIdle.value;
+  }
+
   void _syncSharedLyricTicker() {
-    if (_disposed ||
-        !_needsSharedLyricPosition ||
-        playbackService.playerState != PlayerState.playing) {
-      if (_sharedLyricPositionTicker?.isActive == true) {
+    final shouldRun =
+        !_disposed &&
+        _windowTickersEnabled &&
+        _needsSharedLyricPosition &&
+        playbackService.playerState == PlayerState.playing;
+    if (!shouldRun) {
+      if (_sharedLyricPositionTimer != null ||
+          _sharedLyricPositionTicker?.isActive == true) {
         _resumeSharedLyricFromFrozen = true;
       }
-      _sharedLyricPositionTicker?.stop();
+      _stopSharedLyricTimer();
       _sharedLyricLastTick = Duration.zero;
+      _sharedLyricLastPaint = null;
       return;
     }
-    _sharedLyricPositionTicker ??= createTicker(_onSharedLyricTick);
-    if (!_sharedLyricPositionTicker!.isActive) {
+    if (_lyricVsyncExperiment) {
+      if (_sharedLyricPositionTicker != null) return;
       _sharedLyricLastTick = Duration.zero;
-      _sharedLyricPositionTicker!.start();
+      _sharedLyricLastPaint = null;
+      _sharedLyricPositionTicker = createTicker(_onSharedLyricTick)..start();
+      return;
     }
+    if (_sharedLyricPositionTimer != null) return;
+    _sharedLyricLastTick = Duration.zero;
+    _sharedLyricClock
+      ..reset()
+      ..start();
+    _sharedLyricPositionTimer = Timer.periodic(
+      lyricLineFrameInterval,
+      (_) => _onSharedLyricTick(_sharedLyricClock.elapsed),
+    );
+  }
+
+  void _stopSharedLyricTimer() {
+    _sharedLyricPositionTimer?.cancel();
+    _sharedLyricPositionTimer = null;
+    _sharedLyricPositionTicker?.stop();
+    _sharedLyricPositionTicker?.dispose();
+    _sharedLyricPositionTicker = null;
+    _sharedLyricClock.stop();
   }
 
   void _onSharedLyricTick(Duration elapsed) {
     if (_disposed || !mounted) return;
+    if (_lyricVsyncExperiment) {
+      final lastPaint = _sharedLyricLastPaint;
+      if (lastPaint != null && elapsed - lastPaint < _lyricVsyncInterval) {
+        return;
+      }
+      _sharedLyricLastPaint = elapsed;
+    }
     if (_resumeSharedLyricFromFrozen) {
       _resumeSharedLyricFromFrozen = false;
       _sharedLyricLastTick = elapsed;
@@ -929,8 +1039,13 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
     _idleCleanupTimer = Timer(const Duration(seconds: 5), () {
       if (!_disposed && mounted && !_didIdleCleanup) {
         _didIdleCleanup = true;
-        LyricsLinePainter.trimPool();
-        LyricsLineWidget.clearBlurFilterCache();
+        // 播放中不清歌词缓存：扫光和发光每帧都要查表，清了会让整行重新排版，
+        // 内存反而被频繁分配顶高。暂停或离开播放页后由内存监控按压力回收。
+        final state = playbackService.playerState;
+        if (state != PlayerState.playing && state != PlayerState.stalled) {
+          LyricsLinePainter.trimPool();
+          LyricsLineWidget.clearBlurFilterCache();
+        }
       }
     });
   }
@@ -955,16 +1070,17 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
 
   void _queuePlaybackResync({required bool forceScroll}) {
     if (_disposed || !mounted) return;
-    _sharedLyricPositionMs.value = lyricTimelineMsDouble(
-      playbackService.position,
-    );
-    _syncSharedLyricTicker();
+    // 隐藏期写 _sharedLyricPositionMs 会触发整页重绘，和换出节奏对打。
     if (!shouldAcceptLyricUiUpdate(
-      windowFramesEnabled: WindowRenderGate.instance.shouldRender,
+      windowFramesEnabled: _windowTickersEnabled,
     )) {
       _discardPendingLyricLineUpdates();
       return;
     }
+    _sharedLyricPositionMs.value = lyricTimelineMsDouble(
+      playbackService.position,
+    );
+    _syncSharedLyricTicker();
     if (forceScroll) {
       _discardPendingLyricLineUpdates();
       _needsInitialScroll = true;
@@ -999,6 +1115,12 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
   }
 
   void _onWindowFramesEnabled() {
+    _syncSharedLyricTicker();
+    if (!_windowTickersEnabled) {
+      _stopPositionResyncWindow();
+      _discardPendingLyricLineUpdates();
+      return;
+    }
     if (!shouldAcceptLyricUiUpdate(
       windowFramesEnabled: WindowRenderGate.instance.shouldRender,
     )) {
@@ -1008,6 +1130,7 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
     if (_disposed || !mounted) return;
     // 窗口恢复绘制时 Ticker 的 elapsed 已跨过不可见区间，先丢弃旧基准。
     _sharedLyricLastTick = Duration.zero;
+    _startPositionResyncWindow();
     lyricService.forceEmitCurrentLine();
     _syncToPlaybackPosition(duration: Duration.zero, forceScroll: true);
   }
@@ -1100,6 +1223,56 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
     return lyricSnapScrollOffset(offset, dpr);
   }
 
+  // 上下渐隐遮罩的 shader 每帧都会重建：尺寸和模糊开关不变就复用同一个。
+  Shader? _maskShaderCache;
+  Rect? _maskShaderBounds;
+  bool? _maskShaderEnableBlur;
+
+  Shader _lyricMaskShader(Rect bounds, {required bool enableBlur}) {
+    final cached = _maskShaderCache;
+    if (cached != null &&
+        _maskShaderBounds == bounds &&
+        _maskShaderEnableBlur == enableBlur) {
+      return cached;
+    }
+    if (!PerfLayers.mask) {
+      // 排查用：关掉边缘遮罩，整块可见。
+      final shader = const LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: [Colors.black, Colors.black],
+      ).createShader(bounds);
+      _maskShaderCache = shader;
+      _maskShaderBounds = bounds;
+      _maskShaderEnableBlur = enableBlur;
+      return shader;
+    }
+    // 开启模糊模式 → 加大边缘渐隐；关闭 → 缩小边缘渐隐、外层硬边。
+    // 开启了歌词模糊 → 加大边缘渐隐（和模糊效果协同）
+    // 关闭 → 仅保留很小的边缘淡出以免生硬裁切
+    final fadeIn = enableBlur
+        ? _shaderFadeInWithBlur
+        : _shaderFadeInWithoutBlur;
+    final fadeOut = enableBlur
+        ? _shaderFadeOutWithBlur
+        : _shaderFadeOutWithoutBlur;
+    final shader = LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      colors: const [
+        Colors.transparent,
+        Colors.black,
+        Colors.black,
+        Colors.transparent,
+      ],
+      stops: [0.0, fadeIn, fadeOut, 1.0],
+    ).createShader(bounds);
+    _maskShaderCache = shader;
+    _maskShaderBounds = bounds;
+    _maskShaderEnableBlur = enableBlur;
+    return shader;
+  }
+
   /// 启动 ValueTransition 驱动的滚动 Ticker
   void _startScrollTicker() {
     if (_scrollTickerActive) return;
@@ -1125,10 +1298,10 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
     _lastTickElapsed = elapsed;
     _scrollTransition.update(delta);
     if (scrollController.hasClients) {
+      // 动画期间按连续值走：每帧再取整到设备像素，120Hz 下一段 12px 的滚动会有
+      // 四十多帧原地不动、然后一帧跳一格，整列看着就是抖。落位在停下的那一帧再取整。
       _runProgrammaticScroll(
-        () => scrollController.jumpTo(
-          _snappedScrollOffset(_scrollTransition.value),
-        ),
+        () => scrollController.jumpTo(_scrollTransition.value),
       );
     }
     if (!_scrollTransition.isActive) {
@@ -1302,6 +1475,7 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
       _cachedHeights = cached.heights;
       _cachedBackgroundVocalHeights = cached.backgroundVocalHeights;
       _cachedLyricFontFamily = fontFamily;
+      _offsetsComputedWidth = maxWidth;
       _markOffsetsComputed();
       return;
     }
@@ -1718,6 +1892,7 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
     }
     LyricsLinePainter.recycleTextPainter(painter);
 
+    _offsetsComputedWidth = maxWidth;
     _markOffsetsComputed();
   }
 
@@ -1725,6 +1900,19 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
     _pendingScrollRetries = 0;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_disposed || !mounted) return;
+      // 宽度变化后的回锚要等新行高量完再跳，否则用的还是旧偏移。
+      if (_viewportAnchorPending) {
+        if (_offsetsComputedWidth != _cachedMaxWidth) {
+          // 这次量的是上一版宽度，等下一次量完再收尾。
+          return;
+        }
+        _viewportAnchorPending = false;
+        _sizeChangeTimer?.cancel();
+        _sizeChangeTimer = null;
+        if (_scrollState == LyricScrollState.userDragging) return;
+        _syncToPlaybackPosition(duration: Duration.zero, forceScroll: true);
+        return;
+      }
       final forceScroll = shouldForceLyricScrollAfterOffsetsComputed(
         needsInitialScroll: _needsInitialScroll,
         isUserDragging: _scrollState == LyricScrollState.userDragging,
@@ -1824,13 +2012,16 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
       _scrollState = LyricScrollState.idle;
       _sizeChangeTimer?.cancel();
       _sizeChangeTimer = null;
+      _viewportAnchorPending = false;
 
       _cachedMaxWidth = 0.0;
       _cachedOffsets = null;
       _cachedHeights = null;
       _cachedBackgroundVocalHeights = null;
+      _offsetsComputedWidth = 0.0;
       _cachedViewportHeight = 0.0;
       _cachedLyricFontFamily = null;
+      _cachedRenderConfig = null;
       _needsInitialScroll = true;
       _displayPositionMs = lyricTimelineMsDouble(playbackService.position);
       _pendingScrollRetries = 0;
@@ -1881,6 +2072,40 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
     });
   }
 
+  /// 窗口宽高变化会改折行、行高和上下留白，当前句的滚动目标也跟着变。
+  /// 等尺寸稳定后再回锚一次，拖动窗口时逐帧跳会抖。
+  void _scheduleViewportAnchor() {
+    _viewportAnchorPending = true;
+    _sizeChangeTimer?.cancel();
+    _sizeChangeTimer = Timer(const Duration(milliseconds: 160), () {
+      _sizeChangeTimer = null;
+      _anchorCurrentLineAfterViewportChange();
+    });
+  }
+
+  void _anchorCurrentLineAfterViewportChange() {
+    if (_disposed || !mounted || !_viewportAnchorPending) return;
+    // 窗口被折叠到 0 宽时不回锚，也不无限重试。
+    if (_cachedMaxWidth <= 0) {
+      _viewportAnchorPending = false;
+      return;
+    }
+    // 宽度变了但行高还没按新宽度量完，先用旧偏移跳会落错位置；
+    // 等 _markOffsetsComputed 收尾，或者再等一轮。
+    if (_cachedOffsets == null || _offsetsComputedWidth != _cachedMaxWidth) {
+      _sizeChangeTimer?.cancel();
+      _sizeChangeTimer = Timer(const Duration(milliseconds: 160), () {
+        _sizeChangeTimer = null;
+        _anchorCurrentLineAfterViewportChange();
+      });
+      return;
+    }
+    _viewportAnchorPending = false;
+    // 用户正在手动滚歌词时不抢位置，松手后的释放定时器会自己回到当前句。
+    if (_scrollState == LyricScrollState.userDragging) return;
+    _syncToPlaybackPosition(duration: Duration.zero, forceScroll: true);
+  }
+
   int _firstVisibleLineIndex() {
     if (!scrollController.hasClients) return _viewportRange.start;
     final viewportContext =
@@ -1923,14 +2148,15 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
         toIndex >= heights.length) {
       return null;
     }
+    final target = _targetScrollOffsetFor(toIndex);
+    if (target == null) return null;
+    // 按缓存表算绝对位置：相对差值会把间奏行收缩时的补偿一直留在滚动位置里，越播越偏。
     return _snappedScrollOffset(
-      lyricStaggerScrollTarget(
-        currentOffset: scrollController.offset,
+      lyricClampScrollForLineAdvance(
+        from: scrollController.offset,
+        to: target,
         fromIndex: fromIndex,
         toIndex: toIndex,
-        offsets: offsets,
-        heights: heights,
-        alignment: widget.currentLineAlignment,
       ),
     );
   }
@@ -2122,7 +2348,7 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
         _beginUserScrolling();
       case LyricUserScrollPhase.updated:
         _markActivity();
-        _userScrollHoldTimer?.cancel();
+        _scheduleUserScrollRelease();
       case LyricUserScrollPhase.ended:
         _scheduleUserScrollRelease();
     }
@@ -2130,7 +2356,6 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
 
   void _beginUserScrolling() {
     _markActivity();
-    _userScrollHoldTimer?.cancel();
     if (_scrollState != LyricScrollState.userDragging) {
       _stopScrollTicker();
       _discardDepartingBackgroundVocal();
@@ -2142,6 +2367,8 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
         _jumpTriggerId++;
       });
     }
+    // 手动滚动一开始就挂上兜底释放：漏掉一次结束通知也会自动解锁。
+    _scheduleUserScrollRelease();
   }
 
   void _scheduleUserScrollRelease() {
@@ -2157,7 +2384,14 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
         : viewportStrategy.userScrollHoldDuration;
     _userScrollHoldTimer?.cancel();
     _userScrollHoldTimer = Timer(holdDuration, () {
-      if (!mounted || _userScrollTracker.isActive) return;
+      if (!mounted) return;
+      _userScrollHoldTimer = null;
+      // 滚动结束通知可能被漏掉，这里强制收尾，避免一直停在手动滚动、跟随再也不恢复。
+      _userScrollTracker.end();
+      if (_scrollState != LyricScrollState.userDragging) {
+        _postDragSkipPending = false;
+        return;
+      }
       setState(() {
         _scrollState = LyricScrollState.idle;
         _pendingStaggerScroll = false;
@@ -2210,6 +2444,13 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
   void _scrollToLine(_LyricScrollRequest request) {
     if (_disposed || request.updateGeneration != _lyricLineUpdateGeneration) {
       return;
+    }
+    // 手动滚动状态只在不缺释放定时器时才算数，避免一次漏通知把跟随永久锁死。
+    if (_scrollState == LyricScrollState.userDragging &&
+        !_userScrollTracker.isActive &&
+        _userScrollHoldTimer == null) {
+      _scrollState = LyricScrollState.idle;
+      _postDragSkipPending = false;
     }
     if (shouldIgnoreLyricFollowWhileUserScrolling(
       isUserDragging: _scrollState == LyricScrollState.userDragging,
@@ -2346,7 +2587,18 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
   }
 
   double? _highlightDeadlineForLine(int lineIndex) {
-    return lyricHighlightDeadlineMsForLine(widget.lyric, lineIndex)?.toDouble();
+    // 只和歌词内容有关，换歌词时整体作废；行切换不再逐行往后扫。
+    if (!identical(_highlightDeadlineLyric, widget.lyric)) {
+      _highlightDeadlineLyric = widget.lyric;
+      _highlightDeadlineCache.clear();
+    }
+    return _highlightDeadlineCache.putIfAbsent(
+      lineIndex,
+      () => lyricHighlightDeadlineMsForLine(
+        widget.lyric,
+        lineIndex,
+      )?.toDouble(),
+    );
   }
 
   Set<int> _renderableLineIndices(List<int> indices) {
@@ -2563,7 +2815,12 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
   }
 
   void _startPositionResyncWindow() {
-    if (_disposed) return;
+    if (!shouldRunLyricPositionResyncTimer(
+      windowFramesEnabled: _windowTickersEnabled,
+      disposed: _disposed,
+    )) {
+      return;
+    }
     _positionResyncTimer ??= Timer.periodic(
       const Duration(milliseconds: 250),
       (_) => _resyncFromPositionTick(playbackService.position),
@@ -2583,9 +2840,16 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
     });
   }
 
+  void _stopPositionResyncWindow() {
+    _positionResyncTimer?.cancel();
+    _positionResyncTimer = null;
+    _positionResyncStopTimer?.cancel();
+    _positionResyncStopTimer = null;
+  }
+
   void _resyncFromPositionTick(double position) {
     if (!shouldAcceptLyricUiUpdate(
-      windowFramesEnabled: WindowRenderGate.instance.shouldRender,
+      windowFramesEnabled: _windowTickersEnabled,
     )) {
       return;
     }
@@ -2868,6 +3132,7 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
 
   @override
   Widget build(BuildContext context) {
+    PerfProbe.countBuild('LyricScrollView');
     final renderConfig = context.watch<LyricViewController>().renderConfig;
     final viewportStrategy = LyricViewportStrategy(
       leadingLines: renderConfig.viewportLeadingLines,
@@ -2881,18 +3146,33 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
     final lyricFontFamily = context
         .watch<ThemeProvider>()
         .resolvedLyricFontFamily;
+    // 错峰配置每帧都要用，提到 build 顶部，行内不再重复读 provider。
+    final staggerEnabled = renderConfig.enableStaggeredAnimation;
+    final staggerStyle = renderConfig.staggerStyle;
     return LayoutBuilder(
       builder: (context, constraints) {
+        final annotationVisibilityChanged =
+            _cachedRenderConfig?.showTranslation !=
+                renderConfig.showTranslation ||
+            _cachedRenderConfig?.showRoman != renderConfig.showRoman;
         final needsOffsets =
             _cachedOffsets == null ||
             constraints.maxWidth != _cachedMaxWidth ||
-            _cachedLyricFontFamily != lyricFontFamily;
+            _cachedLyricFontFamily != lyricFontFamily ||
+            annotationVisibilityChanged;
         if (needsOffsets) {
           _cachedMaxWidth = constraints.maxWidth;
+          _cachedLyricFontFamily = lyricFontFamily;
+          _cachedRenderConfig = renderConfig;
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (_disposed || !mounted) return;
             _computeOffsets(constraints.maxWidth);
           });
+          // 宽度变化会重算折行和行高，当前句的偏移跟着变；等尺寸稳定后回锚。
+          // 第一次布局（offsets 还是 null）交给初始滚动，不在这里抢。
+          if (_cachedOffsets != null) {
+            _scheduleViewportAnchor();
+          }
         }
 
         final viewportHeight = constraints.maxHeight;
@@ -2902,6 +3182,7 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
             (viewportHeight - _cachedViewportHeight).abs() > 0.5;
         if (viewportHeightChanged) {
           _cachedViewportHeight = viewportHeight;
+          _scheduleViewportAnchor();
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (_disposed || !mounted) return;
             _syncToPlaybackPosition(
@@ -2925,10 +3206,12 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
           alignment: widget.currentLineAlignment,
         );
         final userIsDragging = _scrollState == LyricScrollState.userDragging;
+        // 行内容宽度：视口宽减去行左右内边距，直接传给行，行内不再套 LayoutBuilder。
+        final lineWidth = constraints.maxWidth - transitionTileMargin * 2;
         return Stack(
           clipBehavior: Clip.none,
           children: [
-            RepaintBoundary(
+            KeyedSubtree(
               key: const ValueKey('lyric_list_view'),
               child: Container(
                 color: Colors.transparent,
@@ -2953,34 +3236,19 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
                     }
                     return false;
                   },
-                  child: ShaderMask(
-                    shaderCallback: (Rect bounds) {
-                      // 开启了歌词模糊 → 加大边缘渐隐（和模糊效果协同）
-                      // 关闭 → 仅保留很小的边缘淡出以免生硬裁切
-                      final fadeIn = renderConfig.enableBlur
-                          ? _shaderFadeInWithBlur
-                          : _shaderFadeInWithoutBlur;
-                      final fadeOut = renderConfig.enableBlur
-                          ? _shaderFadeOutWithBlur
-                          : _shaderFadeOutWithoutBlur;
-                      return LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: const [
-                          Colors.transparent,
-                          Colors.black,
-                          Colors.black,
-                          Colors.transparent,
-                        ],
-                        stops: [0.0, fadeIn, fadeOut, 1.0],
-                      ).createShader(bounds);
-                    },
+                  child: _LyricEdgeMask(
+                    enabled: PerfLayers.mask,
+                    shaderCallback: (Rect bounds) => _lyricMaskShader(
+                      bounds,
+                      enableBlur: renderConfig.enableBlur,
+                    ),
                     blendMode: BlendMode.dstIn,
                     child: ListView.builder(
                       key: const ValueKey('lyric_list_view_inner'),
                       controller: scrollController,
                       addAutomaticKeepAlives: true, // 改为 true，保持 Widget 状态
-                      addRepaintBoundaries: true, // 改为 true，每行独立重绘
+                      // 每行单独成层：只有正在唱的那行每帧重画，其它行由引擎复用。
+                      addRepaintBoundaries: true,
                       scrollCacheExtent: ScrollCacheExtent.pixels(
                         viewportStrategy.cacheExtent(constraints.maxHeight),
                       ),
@@ -3017,28 +3285,15 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
                         );
                         final opacity = dist == 0 || isGroupLine || isActiveLine
                             ? 1.0
-                            : pow(_opacityBase, dist).toDouble().clamp(
-                                _opacityMinClamp,
-                                _opacityMaxClamp,
-                              );
-                        final staggerDelay =
-                            _lyricViewController
-                                    ?.renderConfig
-                                    .enableStaggeredAnimation ==
-                                true
-                            ? _lyricViewController?.renderConfig.staggerStyle ==
-                                      LyricStaggerStyle.spring
-                                  ? lyricSpringItemDelay(
-                                      itemIndex: i,
-                                      visibleStartIndex:
-                                          _staggerVisibleStartIndex,
-                                    )
-                                  : Duration(
-                                      milliseconds:
-                                          ((30 * (dist + 1) * (5 + dist) ~/ 5)
-                                              .clamp(0, _staggerMaxMs)),
-                                    )
-                            : Duration.zero;
+                            : _distanceOpacity(dist);
+                        final staggerDelay = !staggerEnabled
+                            ? Duration.zero
+                            : staggerStyle == LyricStaggerStyle.spring
+                            ? lyricSpringItemDelay(
+                                itemIndex: i,
+                                visibleStartIndex: _staggerVisibleStartIndex,
+                              )
+                            : _smoothStaggerDelay(dist);
                         Widget lineWidget = SizedBox(
                           key: _keyForLine(i),
                           child: LyricsLineWidget(
@@ -3047,6 +3302,7 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
                             ),
                             line: line,
                             opacity: opacity,
+                            lineWidth: lineWidth,
                             distance: lyricLineVisualDistance(
                               index: i,
                               mainLine: _mainLine,
@@ -3120,6 +3376,9 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
       }
     }
     _stopScrollTicker();
+    _sharedLyricPositionTicker?.stop();
+    _sharedLyricPositionTicker?.dispose();
+    _sharedLyricPositionTicker = null;
     _lineKeys.clear();
     _ensureVisibleTimer?.cancel();
     _userScrollHoldTimer?.cancel();
@@ -3140,16 +3399,46 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
     WindowRenderGate.instance.framesEnabled.removeListener(
       _onWindowFramesEnabled,
     );
+    WindowRenderGate.instance.backgroundIdle.removeListener(
+      _onWindowFramesEnabled,
+    );
     lyricLineStreamSubscription.cancel();
-    _sharedLyricPositionTicker?.dispose();
+    _stopSharedLyricTimer();
     _sharedLyricPositionMs.dispose();
-    _positionResyncTimer?.cancel();
-    _positionResyncStopTimer?.cancel();
+    _stopPositionResyncWindow();
     scrollController.dispose();
 
     // 清空 TextPainter 对象池，释放内存
     LyricsLinePainter.clearPool();
     LyricsLineWidget.clearBlurFilterCache();
     super.dispose();
+  }
+}
+
+/// 歌词区上下边缘渐隐遮罩。
+///
+/// 排查开关：`PerfLayers.mask` 关闭时直接返回子树，用来量 ShaderMask 的
+/// `dstIn` 整层 saveLayer 每帧吃掉多少时间（只改渐隐层的去留，不动别的）。
+class _LyricEdgeMask extends StatelessWidget {
+  const _LyricEdgeMask({
+    required this.enabled,
+    required this.shaderCallback,
+    required this.blendMode,
+    required this.child,
+  });
+
+  final bool enabled;
+  final ShaderCallback shaderCallback;
+  final BlendMode blendMode;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!enabled) return child;
+    return ShaderMask(
+      shaderCallback: shaderCallback,
+      blendMode: blendMode,
+      child: child,
+    );
   }
 }

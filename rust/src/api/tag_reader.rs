@@ -1194,15 +1194,14 @@ impl AudioFolder {
             .filter(|audio_path| !referenced.contains(&path_key(audio_path)))
             .collect();
         let read_results = read_audio_paths_parallel(&unreferenced_paths, |_| {});
-        if let Some(failed_path) = read_results
-            .iter()
-            .position(Option::is_none)
-            .and_then(|index| unreferenced_paths.get(index))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("failed to read audio: {}", failed_path.display()),
-            ));
+        let failed = read_results.iter().filter(|audio| audio.is_none()).count();
+        if failed > 0 {
+            log::warn!(
+                target: "tag",
+                "skipped {} unreadable files while scanning {}",
+                failed,
+                path.display()
+            );
         }
         let mut audios: Vec<Audio> = read_results.into_iter().flatten().collect();
         audios.extend(cue_audios);
@@ -2749,10 +2748,10 @@ fn discover_new_audio_folders(
     existing_paths: &HashSet<String>,
     new_entries: &mut Vec<serde_json::Value>,
     scanned: &mut HashSet<String>,
-) -> io::Result<()> {
+) {
     let dir_str = root.to_string_lossy().to_string();
     if !scanned.insert(dir_str.clone()) {
-        return Ok(());
+        return;
     }
 
     if !existing_paths.contains(&dir_str) {
@@ -2761,7 +2760,9 @@ fn discover_new_audio_folders(
                 new_entries.push(audio_folder.to_json_value());
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            Err(error) => {
+                log::warn!(target: "library", "skipped folder {}: {}", root.display(), error);
+            }
         }
     }
 
@@ -2769,16 +2770,31 @@ fn discover_new_audio_folders(
 
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            log::warn!(target: "library", "skipped folder {}: {}", root.display(), error);
+            return;
+        }
     };
     for entry in entries {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            discover_new_audio_folders(&entry.path(), existing_paths, new_entries, scanned)?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                log::warn!(target: "library", "{}", error);
+                continue;
+            }
+        };
+        let is_dir = match entry.file_type() {
+            Ok(file_type) => file_type.is_dir(),
+            Err(error) => {
+                log::warn!(target: "library", "{}", error);
+                continue;
+            }
+        };
+        if is_dir {
+            discover_new_audio_folders(&entry.path(), existing_paths, new_entries, scanned);
         }
     }
-    Ok(())
 }
 
 fn add_missing_audio_files(
@@ -4042,8 +4058,7 @@ mod tag_reader_tests {
 
         let mut new_entries = Vec::new();
         let mut scanned = HashSet::new();
-        discover_new_audio_folders(&album, &HashSet::new(), &mut new_entries, &mut scanned)
-            .expect("discover nested audio folders");
+        discover_new_audio_folders(&album, &HashSet::new(), &mut new_entries, &mut scanned);
 
         let found: HashSet<String> = new_entries
             .iter()
@@ -4734,7 +4749,7 @@ pub fn update_index(
                 &existing_paths,
                 &mut new_entries,
                 &mut scanned_dirs,
-            )?;
+            );
         }
         if !new_entries.is_empty() {
             index_changed = true;

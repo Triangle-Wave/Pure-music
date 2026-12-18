@@ -203,7 +203,10 @@ class DesktopLyricService extends ChangeNotifier {
 
   final PlayService playService;
   DesktopLyricService(this.playService) {
-    _positionSyncListener = _sendLyricProgressSnapshot;
+    _positionSyncListener = () {
+      _sendLyricProgressSnapshot();
+      _syncNextSongPreview();
+    };
     _rateListener = _sendLyricProgressSnapshot;
     _playbackService.positionSyncNotifier.addListener(_positionSyncListener);
     _playbackService.rate.addListener(_rateListener);
@@ -244,6 +247,8 @@ class DesktopLyricService extends ChangeNotifier {
   final Map<int, int> _gapLineIdByStart = <int, int>{};
   int _nextLyricLineId = 0;
   int _nextSyntheticLineId = -1;
+  String? _previewedNextSongPath;
+  static const double _nextSongPreviewLeadSeconds = 5;
   Pointer<Void>? _jobHandle;
 
   /// 桌面歌词是否正在运行
@@ -329,6 +334,7 @@ class DesktopLyricService extends ChangeNotifier {
     _gapLineIdByStart.clear();
     _nextLyricLineId = 0;
     _nextSyntheticLineId = -1;
+    _previewedNextSongPath = null;
     _WinJobObject.close(_jobHandle);
     _jobHandle = null;
     DesktopLyricVisibility.instance.onLyricStopped();
@@ -369,20 +375,25 @@ class DesktopLyricService extends ChangeNotifier {
     final currScheme = ThemeProvider.instance.darkScheme;
     const isDarkMode = true;
     try {
-      final process = await Process.start(desktopLyricPath, [
-        json.encode(
-          msg.InitArgsMessage(
-            _playbackService.playerState == PlayerState.playing,
-            nowPlaying?.title ?? '无',
-            nowPlaying?.artist ?? '无',
-            nowPlaying?.album ?? '无',
-            isDarkMode,
-            currScheme.primary.toARGB32(),
-            currScheme.surfaceContainer.toARGB32(),
-            currScheme.onSurface.toARGB32(),
-          ).toJson(),
-        ),
-      ]);
+      final process = await Process.start(
+        desktopLyricPath,
+        [
+          json.encode(
+            msg.InitArgsMessage(
+              _playbackService.playerState == PlayerState.playing,
+              nowPlaying?.title ?? '无',
+              nowPlaying?.artist ?? '无',
+              nowPlaying?.album ?? '无',
+              isDarkMode,
+              currScheme.primary.toARGB32(),
+              currScheme.surfaceContainer.toARGB32(),
+              currScheme.onSurface.toARGB32(),
+            ).toJson(),
+          ),
+        ],
+        // 固定工作目录，便于子进程按 Windows 搜索顺序复用主程序目录的引擎 DLL
+        workingDirectory: path.dirname(Platform.resolvedExecutable),
+      );
       return process;
     } catch (e) {
       log.desktopLyric.error(
@@ -518,6 +529,8 @@ class DesktopLyricService extends ChangeNotifier {
     int? romanPosition,
     int? translationPosition,
     bool? showNowPlayingInfo,
+    bool? autoHideSongInfo,
+    bool? showNextSongPreview,
     bool? hideOnPause,
     int? lyricTextAlign,
     int? lyricAnimation,
@@ -550,6 +563,8 @@ class DesktopLyricService extends ChangeNotifier {
         romanPosition: romanPosition,
         translationPosition: translationPosition,
         showNowPlayingInfo: showNowPlayingInfo,
+        autoHideSongInfo: autoHideSongInfo,
+        showNextSongPreview: showNextSongPreview,
         hideOnPause: hideOnPause,
         lyricTextAlign: lyricTextAlign,
         lyricAnimation: lyricAnimation,
@@ -607,6 +622,7 @@ class DesktopLyricService extends ChangeNotifier {
   void sendPlayerStateMessage(bool isPlaying) {
     sendMessage(msg.PlayerStateChangedMessage(isPlaying));
     _sendLyricProgressSnapshot();
+    _syncNextSongPreview();
   }
 
   void sendNowPlayingMessage(Audio nowPlaying) {
@@ -618,6 +634,7 @@ class DesktopLyricService extends ChangeNotifier {
     _gapLineIdByStart.clear();
     _nextLyricLineId = 0;
     _nextSyntheticLineId = -1;
+    _previewedNextSongPath = null;
     sendMessage(
       msg.NowPlayingChangedMessage(
         nowPlaying.title,
@@ -865,7 +882,41 @@ class DesktopLyricService extends ChangeNotifier {
     _progressSyncTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (_playbackService.playerState != PlayerState.playing) return;
       _sendLyricProgressSnapshot();
+      _syncNextSongPreview();
     });
+  }
+
+  /// 歌曲最后几秒把下一首推给桌面歌词；离开最后几秒或没有下一首时清除。
+  ///
+  /// 同一首只推一次，避免每秒重复；换歌、seek 回来都会重新判断。
+  void _syncNextSongPreview() {
+    if (!_isRunning || _process == null) return;
+    final settings = AppSettings.instance;
+    if (!settings.desktopShowNextSongPreview ||
+        !settings.desktopShowNowPlayingInfo) {
+      if (_previewedNextSongPath != null) {
+        _previewedNextSongPath = null;
+        sendMessage(const msg.NextSongPreviewMessage('', ''));
+      }
+      return;
+    }
+    final current = _playbackService.nowPlaying;
+    final length = _playbackService.length;
+    if (current == null || length <= 0) return;
+    final remaining = length - _playbackService.position;
+    final upcoming = remaining > 0 && remaining <= _nextSongPreviewLeadSeconds
+        ? _playbackService.upcomingAudio
+        : null;
+    if (upcoming == null) {
+      if (_previewedNextSongPath != null) {
+        _previewedNextSongPath = null;
+        sendMessage(const msg.NextSongPreviewMessage('', ''));
+      }
+      return;
+    }
+    if (upcoming.path == _previewedNextSongPath) return;
+    _previewedNextSongPath = upcoming.path;
+    sendMessage(msg.NextSongPreviewMessage(upcoming.title, upcoming.artist));
   }
 
   void _sendLyricProgressSnapshot() {
@@ -1084,6 +1135,8 @@ class DesktopLyricService extends ChangeNotifier {
       lyricFontWeight: settings.desktopLyricFontWeight,
       showLyricTranslation: settings.desktopShowTranslation,
       showNowPlayingInfo: settings.desktopShowNowPlayingInfo,
+      autoHideSongInfo: settings.desktopAutoHideSongInfo,
+      showNextSongPreview: settings.desktopShowNextSongPreview,
       hideOnPause: settings.desktopHideOnPause,
       showRoman: settings.showDesktopLyricRoman,
       romanPosition: settings.desktopLyricRomanPosition,

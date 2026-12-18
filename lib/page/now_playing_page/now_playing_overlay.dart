@@ -4,6 +4,7 @@ import 'package:pure_music/component/motion.dart';
 import 'package:pure_music/component/transition_snapshot.dart';
 import 'package:pure_music/core/now_playing_overlay_state.dart';
 import 'package:pure_music/core/paths.dart' as app_paths;
+import 'package:pure_music/core/now_playing_overlay_state.dart';
 import 'package:pure_music/core/settings.dart';
 import 'package:pure_music/page/now_playing_page/now_playing_visibility.dart';
 

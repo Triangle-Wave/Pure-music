@@ -259,7 +259,7 @@ enum SleepTimerAction {
   quit;
 
   static SleepTimerAction? fromString(String name) {
-    for (final value in SleepTimerAction.values) {
+    for (var value in SleepTimerAction.values) {
       if (_matchesStoredEnumName(name, value.name)) return value;
     }
     return null;

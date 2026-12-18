@@ -24,7 +24,14 @@ param(
     [ValidateSet(0, 1, 2, 3, 4, 5)]
     [int]$Mode = 0,
     [switch]$NonInteractive,
-    [switch]$Clean
+    [switch]$Clean,
+    # 清理构建目录时保住 Rust 编译缓存（cargokit 的 cargo target），省掉一次全量 cargo 重编
+    [switch]$KeepRustCache,
+    # 只跑产物文件校验，不编译：-CheckKeyFiles <应用目录>
+    [string]$CheckKeyFiles = "",
+    # 性能排查构建：带 --dart-define=PERF_PROBE=true。压测脚本靠它自动进播放页、
+    # 写探针日志；不带这个开关打出来的包，压测会静默地不跑（2026-11-30 踩过）。
+    [switch]$PerfProbe
 )
 
 try { chcp 65001 | Out-Null } catch {}
@@ -123,6 +130,24 @@ function Invoke-RoboCopy([string]$src, [string]$dest) {
 
 function Write-Utf8NoBom([string]$path, [string]$content) {
     [System.IO.File]::WriteAllText($path, $content, [System.Text.UTF8Encoding]::new($false))
+}
+
+# 不依赖 Get-FileHash：长时间构建后 PowerShell 5.1 偶发找不到该命令。
+function Get-Sha256Hex([string]$path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($path)
+        try {
+            $bytes = $sha.ComputeHash($stream)
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+    finally {
+        $sha.Dispose()
+    }
+    return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
 }
 
 function Get-InnoSetupCompilerPath() {
@@ -247,6 +272,89 @@ function Set-CompileParallelism() {
     Write-Host ("Compile parallelism: jobs={0} (logical={1})" -f $jobCount, $logical) -ForegroundColor Gray
 }
 
+function Get-FlutterIconTools {
+    $flutterCommand = Get-Command "flutter" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $flutterCommand -or [string]::IsNullOrWhiteSpace($flutterCommand.Source)) { return $null }
+    $flutterRoot = Split-Path (Split-Path $flutterCommand.Source -Parent) -Parent
+    $engineDir = Join-Path $flutterRoot "bin\cache\artifacts\engine\windows-x64"
+    $tools = @{
+        Dart        = Join-Path $flutterRoot "bin\cache\dart-sdk\bin\dart.exe"
+        ConstFinder = Join-Path $engineDir "const_finder.dart.snapshot"
+        FontSubset  = Join-Path $engineDir "font-subset.exe"
+    }
+    foreach ($path in $tools.Values) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    }
+    return $tools
+}
+
+function Get-UsedIconCodePoints($tools) {
+    $buildRoot = Join-Path $PSScriptRoot ".dart_tool\flutter_build"
+    if (-not (Test-Path -LiteralPath $buildRoot -PathType Container)) { return $null }
+    $appDill = Get-ChildItem -LiteralPath $buildRoot -Recurse -File -Filter "app.dill" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1
+    if (-not $appDill) { return $null }
+    $dart = $tools.Dart
+    $constFinder = $tools.ConstFinder
+    # 码点提取/解析失败只跳过裁剪并保留全量字体，不能中断打包
+    try {
+        $json = & $dart $constFinder `
+            --kernel-file $appDill.FullName `
+            --class-library-uri "package:flutter/src/widgets/icon_data.dart" `
+            --class-name "IconData" `
+            --annotation-class-name "_StaticIconProvider" `
+            --annotation-class-library-uri "package:flutter/src/widgets/icon_data.dart" 2>$null
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($json)) { return $null }
+        $parsed = $json | ConvertFrom-Json
+        # 有动态 IconData 时无法静态枚举，保持全量字体
+        if (@($parsed.nonConstantLocations).Count -gt 0) { return $null }
+        $result = @{}
+        foreach ($icon in @($parsed.constantInstances)) {
+            $family = [string]$icon.fontFamily
+            if ([string]::IsNullOrWhiteSpace($family)) { continue }
+            $package = [string]$icon.fontPackage
+            $key = if ([string]::IsNullOrWhiteSpace($package)) { $family } else { "packages/$package/$family" }
+            if (-not $result.ContainsKey($key)) { $result[$key] = @() }
+            $result[$key] += [int]$icon.codePoint
+        }
+        return $result
+    }
+    catch {
+        Write-Warning ("Icon code point extraction failed ({0}); skipping icon font subsetting." -f $_.Exception.Message)
+        return $null
+    }
+}
+
+function Invoke-FontSubset($fontPath, $codePoints, $fontSubset) {
+    if (-not (Test-Path -LiteralPath $fontPath -PathType Leaf)) { return }
+    $unique = @($codePoints | Sort-Object -Unique)
+    if ($unique.Count -eq 0) { return }
+    $before = (Get-Item -LiteralPath $fontPath).Length
+    $tempPath = "$fontPath.subset"
+    if (Test-Path -LiteralPath $tempPath) { Remove-Item -LiteralPath $tempPath -Force }
+    $payloadText = (($unique -join " ") -replace "[^0-9 ]", "").Trim()
+    if ([string]::IsNullOrWhiteSpace($payloadText)) { return }
+    $codeFile = "$tempPath.codes"
+    [System.IO.File]::WriteAllText($codeFile, $payloadText, [System.Text.UTF8Encoding]::new($false))
+    $cmdLine = 'type "{0}" | "{1}" "{2}" "{3}"' -f $codeFile, $fontSubset, $tempPath, $fontPath
+    & $env:ComSpec /c $cmdLine | Out-Null
+    $exitCode = $LASTEXITCODE
+    Remove-Item -LiteralPath $codeFile -Force -ErrorAction SilentlyContinue
+    if ($exitCode -ne 0 -or -not (Test-Path -LiteralPath $tempPath -PathType Leaf)) {
+        if (Test-Path -LiteralPath $tempPath) { Remove-Item -LiteralPath $tempPath -Force }
+        Write-Warning ("Font subsetting failed ({0}), keeping original: {1}" -f $exitCode, $fontPath)
+        return
+    }
+    $after = (Get-Item -LiteralPath $tempPath).Length
+    if ($after -le 0 -or $after -ge $before) {
+        Remove-Item -LiteralPath $tempPath -Force
+        return
+    }
+    Move-Item -LiteralPath $tempPath -Destination $fontPath -Force
+    Write-Host ("Subset {0}: {1:N1} MB -> {2:N0} KB" -f (Split-Path -Leaf $fontPath), ($before / 1MB), ($after / 1KB)) -ForegroundColor Gray
+}
+
 function Optimize-FlutterIconFonts([string]$appDir) {
     $assetsDir = Join-Path $appDir "data\flutter_assets"
     $manifestPath = Join-Path $assetsDir "FontManifest.json"
@@ -262,8 +370,15 @@ function Optimize-FlutterIconFonts([string]$appDir) {
                 if ([string]::IsNullOrWhiteSpace($rel)) { continue }
                 $filePath = Join-Path $assetsDir ($rel -replace "/", "\")
                 if (Test-Path -LiteralPath $filePath -PathType Leaf) {
-                    $removedBytes += (Get-Item -LiteralPath $filePath).Length
-                    Remove-Item -LiteralPath $filePath -Force
+                    $size = (Get-Item -LiteralPath $filePath).Length
+                    try {
+                        Remove-Item -LiteralPath $filePath -Force
+                        $removedBytes += $size
+                    } catch {
+                        # 删除失败（文件被占用、被安全策略拦截等）只跳过瘦身，
+                        # 不影响打包产物的正确性。
+                        Write-Verbose "跳过字体瘦身：$($_.Exception.Message)"
+                    }
                 }
             }
             continue
@@ -284,6 +399,24 @@ function Optimize-FlutterIconFonts([string]$appDir) {
     Write-Utf8NoBom $manifestPath ("[{0}]" -f ($parts -join ","))
     if ($removedBytes -gt 0) {
         Write-Host ("Removed unused icon fonts: {0:N1} MB" -f ($removedBytes / 1MB)) -ForegroundColor Gray
+    }
+
+    $tools = Get-FlutterIconTools
+    if (-not $tools) {
+        Write-Warning "Flutter icon tools not found; skipping icon font subsetting."
+        return
+    }
+    $codePoints = Get-UsedIconCodePoints $tools
+    if (-not $codePoints) {
+        Write-Warning "Icon code points unavailable; skipping icon font subsetting."
+        return
+    }
+    $outlinedKey = "packages/material_symbols_icons/MaterialSymbolsOutlined"
+    if ($codePoints.ContainsKey($outlinedKey)) {
+        Invoke-FontSubset (Join-Path $assetsDir "packages\material_symbols_icons\lib\fonts\MaterialSymbolsOutlined.ttf") $codePoints[$outlinedKey] $tools.FontSubset
+    }
+    if ($codePoints.ContainsKey("MaterialIcons")) {
+        Invoke-FontSubset (Join-Path $assetsDir "fonts\MaterialIcons-Regular.otf") $codePoints["MaterialIcons"] $tools.FontSubset
     }
 }
 
@@ -359,7 +492,12 @@ function New-StagingContainer() {
 function Remove-StagingContainer() {
     if ($script:stagingContainer -and (Test-Path -LiteralPath $script:stagingContainer)) {
         Assert-PathWithin $script:stagingContainer $finalOutputDir
-        Remove-Item -LiteralPath $script:stagingContainer -Recurse -Force -ErrorAction SilentlyContinue
+        try {
+            Remove-Item -LiteralPath $script:stagingContainer -Recurse -Force -ErrorAction SilentlyContinue
+        } catch {
+            # 清理被安全策略拦住时留下暂存目录也不影响产物。
+            Write-Verbose "暂存目录清理跳过：$($_.Exception.Message)"
+        }
         $script:stagingContainer = $null
     }
 }
@@ -424,17 +562,53 @@ function Invoke-Build([string]$version, [bool]$isPortable) {
     }
 
     Invoke-Step "flutter build windows" {
-        if ($Clean) {
-            Write-Host "Clean build requested; removing previous Windows build cache." -ForegroundColor Yellow
+        $buildRoot = Join-Path $PSScriptRoot "build\windows"
+        $stampFile = Join-Path $buildRoot ".build_stamp"
+        $stamp = "{0}|portable={1}|perf={2}" -f $version, $isPortable.ToString().ToLowerInvariant(), $PerfProbe.IsPresent.ToString().ToLowerInvariant()
+        $stampPrevious = if (Test-Path $stampFile) {
+            (Get-Content -LiteralPath $stampFile -TotalCount 1 -ErrorAction SilentlyContinue)
+        } else { $null }
+        # 增量构建不会因为 dart-define 变化重链 app.so，模式不一致时必须整目录重建。
+        if ($Clean -or ($stampPrevious -ne $null -and $stampPrevious -ne $stamp)) {
+            if (-not $Clean) {
+                Write-Host "Build mode changed ($stampPrevious -> $stamp); wiping Windows build cache." -ForegroundColor Yellow
+            }
+            else {
+                Write-Host "Clean build requested; removing previous Windows build cache." -ForegroundColor Yellow
+            }
             $pluginSymlinkDir = Join-Path $PSScriptRoot "windows\flutter\ephemeral\.plugin_symlinks"
             if (Test-Path $pluginSymlinkDir) {
                 Assert-PathWithin $pluginSymlinkDir $PSScriptRoot
                 Remove-Item -LiteralPath $pluginSymlinkDir -Recurse -Force -ErrorAction SilentlyContinue
             }
-            $buildDir = Join-Path $PSScriptRoot "build\windows"
-            if (Test-Path $buildDir) {
-                Assert-PathWithin $buildDir $PSScriptRoot
-                Remove-Item -LiteralPath $buildDir -Recurse -Force -ErrorAction SilentlyContinue
+            $rustCacheDir = Join-Path $buildRoot "x64\plugins\rust_lib_pure_music\cargokit_build"
+            $rustCacheKeep = Join-Path $PSScriptRoot "build\.cargokit_cache"
+            if ($KeepRustCache.IsPresent -and (Test-Path $rustCacheDir)) {
+                if (Test-Path $rustCacheKeep) {
+                    Remove-Item -LiteralPath $rustCacheKeep -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                try {
+                    Move-Item -LiteralPath $rustCacheDir -Destination $rustCacheKeep -Force -ErrorAction Stop
+                    Write-Host "Kept Rust build cache for reuse." -ForegroundColor Yellow
+                }
+                catch {
+                    Write-Warning "Could not keep Rust build cache: $($_.Exception.Message)"
+                }
+            }
+            if (Test-Path $buildRoot) {
+                Assert-PathWithin $buildRoot $PSScriptRoot
+                Remove-Item -LiteralPath $buildRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if ($KeepRustCache.IsPresent -and (Test-Path $rustCacheKeep)) {
+                $rustCacheParent = Split-Path -Parent $rustCacheDir
+                New-Item -ItemType Directory -Force -Path $rustCacheParent | Out-Null
+                try {
+                    Move-Item -LiteralPath $rustCacheKeep -Destination $rustCacheDir -Force -ErrorAction Stop
+                    Write-Host "Restored Rust build cache." -ForegroundColor Yellow
+                }
+                catch {
+                    Write-Warning "Could not restore Rust build cache: $($_.Exception.Message)"
+                }
             }
         }
         else {
@@ -450,12 +624,17 @@ function Invoke-Build([string]$version, [bool]$isPortable) {
             "--dart-define=APP_VERSION=$version",
             "--dart-define=PORTABLE_BUILD=$($isPortable.ToString().ToLowerInvariant())"
         )
+        if ($PerfProbe) {
+            $flutterArgs += "--dart-define=PERF_PROBE=true"
+        }
         Push-Location $PSScriptRoot
         try {
             flutter @flutterArgs
             if ($LASTEXITCODE -ne 0) { throw "Flutter Windows build failed with exit code $LASTEXITCODE." }
         }
         finally { Pop-Location }
+        New-Item -ItemType Directory -Force -Path $buildRoot | Out-Null
+        Set-Content -LiteralPath $stampFile -Value $stamp -Encoding ascii
     }
 }
 
@@ -471,6 +650,30 @@ function New-AppPackage([string]$artifactRoot, [string]$version, [bool]$isPortab
 
     Invoke-Step "copy build artifacts" {
         Invoke-RoboCopy $buildDir $finalAppDir
+    }
+
+    # 之前从 Release 目录直接运行过便携模式，运行时把用户数据写进了
+    # build 输出的 data\ 和 logs\；这些不是编译产物，混进安装包会带出
+    # 本机听歌记录和设置。首跑会自己重建，这里从临时副本里删掉。
+    Invoke-Step "strip runtime data from staging" {
+        foreach ($relative in @(
+            "logs",
+            "build",
+            "data\audio_echo_logs",
+            "data\cache",
+            "data\db",
+            "data\settings",
+            "data\library.sqlite",
+            "data\library.sqlite-shm",
+            "data\library.sqlite-wal",
+            "data\index.json"
+        )) {
+            $target = Join-Path $finalAppDir $relative
+            if (Test-Path -LiteralPath $target) {
+                Assert-PathWithin $target $finalAppDir
+                Remove-Item -LiteralPath $target -Recurse -Force
+            }
+        }
     }
 
     Write-Host "Normalizing plugin DLL locations..." -ForegroundColor Cyan
@@ -590,17 +793,9 @@ function Test-KeyFiles([string]$appDir) {
         "dll\BASS\basswasapi.dll",
         "dll\BASS\bass_fx.dll",
         "dll\BASS\bassmix.dll",
-        "dll\BASS\bass_ffmpeg.dll",
-        "dll\BASS\avcodec-62.dll",
-        "dll\BASS\avformat-62.dll",
-        "dll\BASS\avutil-60.dll",
-        "dll\BASS\swresample-6.dll",
-        "ffmpeg\LICENSE",
-        "ffmpeg\README-ffmpeg.txt",
-        "ffmpeg\THIRD-PARTY-NOTICES.txt",
-        "licenses\lindera-ipadic-NOTICE.txt",
         "tool\apply_installer_update.ps1",
-        "desktop_lyric\desktop_lyric.exe"
+        "desktop_lyric\desktop_lyric.exe",
+        "desktop_lyric\flutter_windows.dll"
     )
     $missing = @()
     foreach ($rp in $required) {
@@ -672,6 +867,18 @@ function Assert-InstallerUserDataDir([string]$appDir) {
     Write-Host "Installer user_data layout check passed." -ForegroundColor Green
 }
 
+# 只读校验入口：给已有产物目录跑一遍 Test-KeyFiles，不进入交互式打包流程。
+if (-not [string]::IsNullOrWhiteSpace($CheckKeyFiles)) {
+    try {
+        Test-KeyFiles (Resolve-Path -LiteralPath $CheckKeyFiles).Path
+        exit 0
+    }
+    catch {
+        Write-Host $_.Exception.Message -ForegroundColor Red
+        exit 1
+    }
+}
+
 function Write-PortableIntegrityFiles([string]$artifactRoot, [string]$version) {
     $manifestEntries = @()
     $checksumLines = @()
@@ -681,7 +888,7 @@ function Write-PortableIntegrityFiles([string]$artifactRoot, [string]$version) {
     Get-ChildItem -LiteralPath $artifactRoot -Recurse -File | Sort-Object FullName | ForEach-Object {
         if ($excludedNames -contains $_.Name) { return }
         $relativePath = $_.FullName.Substring($artifactRoot.Length).TrimStart('\').Replace('\', '/')
-        $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        $hash = Get-Sha256Hex $_.FullName
         $manifestEntries += [ordered]@{
             path = $relativePath
             size = $_.Length
@@ -834,7 +1041,7 @@ function New-PortablePackage([string]$version, [bool]$buildFirst, [bool]$makeZip
                     throw "Portable zip was not created: $publishedZip"
                 }
                 Set-ZipPortableSupportHidden $publishedZip
-                $hash = (Get-FileHash -LiteralPath $publishedZip -Algorithm SHA256).Hash.ToLowerInvariant()
+                $hash = Get-Sha256Hex $publishedZip
                 Write-Utf8NoBom $publishedChecksum (
                     "{0} *{1}`n" -f $hash, [System.IO.Path]::GetFileName($publishedZip)
                 )
@@ -915,12 +1122,25 @@ function New-InstallerPackage([string]$version, [bool]$buildFirst) {
             foreach ($path in @($publishedInstaller, $publishedChecksum)) {
                 if (Test-Path -LiteralPath $path) {
                     Assert-PathWithin $path $finalOutputDir
-                    Remove-Item -LiteralPath $path -Force
+                    try {
+                        Remove-Item -LiteralPath $path -Force
+                    } catch {
+                        # 删除可能被安全策略拦住（甚至先删后抛），旧产物还在
+                        # 就改名挪开，保证新产物能落位；不在就无需处理。
+                        if (Test-Path -LiteralPath $path) {
+                            try {
+                                $backup = '{0}.old-{1}' -f (Split-Path $path -Leaf), (Get-Date -Format 'yyyyMMddHHmmss')
+                                Rename-Item -LiteralPath $path -NewName $backup
+                            } catch {
+                                Write-Verbose "旧产物改名失败：$($_.Exception.Message)"
+                            }
+                        }
+                    }
                 }
             }
             Move-Item -LiteralPath $compiledInstaller -Destination $publishedInstaller
 
-            $hash = (Get-FileHash -LiteralPath $publishedInstaller -Algorithm SHA256).Hash.ToLowerInvariant()
+            $hash = Get-Sha256Hex $publishedInstaller
             Write-Utf8NoBom $publishedChecksum ("{0} *{1}`n" -f $hash, [System.IO.Path]::GetFileName($publishedInstaller))
         }
     }

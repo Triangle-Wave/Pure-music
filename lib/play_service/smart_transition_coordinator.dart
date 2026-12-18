@@ -76,12 +76,16 @@ final class _PendingSmartTransition {
   double lastPositionSeconds = 0;
   Timer? startRecoveryTimer;
   Timer? completionRecoveryTimer;
+  Timer? mixerWaitTimer;
+  int mixerWaitElapsedMs = 0;
 
   void cancelTimers() {
     startRecoveryTimer?.cancel();
     startRecoveryTimer = null;
     completionRecoveryTimer?.cancel();
     completionRecoveryTimer = null;
+    mixerWaitTimer?.cancel();
+    mixerWaitTimer = null;
   }
 }
 
@@ -164,6 +168,7 @@ final class SmartTransitionCoordinator {
       'generation': _generation,
       'transitionId': _pending?.transitionId ?? _lastTransitionId,
       'plan': plan?['mode'],
+      'reason': plan?['reason'],
       'confidence': plan?['confidence'],
       'cue': {
         'outgoingMs': plan?['outgoing_cue_ms'],
@@ -185,11 +190,62 @@ final class SmartTransitionCoordinator {
     }
     final pending = _beginPendingTransition(target);
     if (!_player.canUseSmartTransition) {
-      _fallback(pending, 'mixer_unavailable');
+      // 上一段过渡还在收尾时 mixer 会暂时不可用；先排队重试，超时才降级。
+      _waitForMixer(pending);
       return;
     }
     if (!_hasRequiredCapabilities(pending)) return;
     unawaited(_analyzeOutgoing(pending));
+  }
+
+  static const _mixerWaitStepMs = 20;
+  static const _mixerWaitLimitMs = 80;
+
+  void _waitForMixer(_PendingSmartTransition pending) {
+    pending.mixerWaitTimer?.cancel();
+    pending.mixerWaitTimer = null;
+    if (_player.canUseSmartTransition) {
+      if (pending.mixerWaitElapsedMs > 0) {
+        AudioEchoLogRecorder.instance.mark(
+          'smart_transition_mixer_wait',
+          extra: {
+            'transitionId': pending.transitionId,
+            'generation': pending.generation,
+            'waitedMs': pending.mixerWaitElapsedMs,
+            'resolved': true,
+          },
+        );
+      }
+      _state = 'analyzing_outgoing';
+      if (!_hasRequiredCapabilities(pending)) return;
+      unawaited(_analyzeOutgoing(pending));
+      return;
+    }
+    if (pending.mixerWaitElapsedMs >= _mixerWaitLimitMs) {
+      AudioEchoLogRecorder.instance.mark(
+        'smart_transition_mixer_wait',
+        extra: {
+          'transitionId': pending.transitionId,
+          'generation': pending.generation,
+          'waitedMs': pending.mixerWaitElapsedMs,
+          'resolved': false,
+        },
+      );
+      _fallback(pending, 'mixer_unavailable: plan_late');
+      return;
+    }
+    if (pending.mixerWaitElapsedMs == 0) {
+      _state = 'waiting_mixer';
+    }
+    pending.mixerWaitElapsedMs += _mixerWaitStepMs;
+    pending.mixerWaitTimer = Timer(
+      const Duration(milliseconds: _mixerWaitStepMs),
+      () {
+        pending.mixerWaitTimer = null;
+        if (!_isCurrent(pending)) return;
+        _waitForMixer(pending);
+      },
+    );
   }
 
   _PendingSmartTransition _beginPendingTransition(
@@ -342,24 +398,28 @@ final class SmartTransitionCoordinator {
     );
     _lastNativeSnapshot = snapshot;
     final state = snapshot['state'] as String? ?? 'missing';
-    if (_hasStarted(state)) {
+    if (state == 'completed') {
+      _complete(pending, snapshot, prepareNext: false);
+      return pending.committed;
+    }
+    if (_hasStarted(state) || _nativeStarted(snapshot)) {
       _commitStarted(pending, snapshot);
+      if (!pending.committed) {
+        _player.forceAdoptSmartTransition(pending.transitionId);
+      }
+      _player.completeSmartTransition(pending.transitionId);
     } else {
       _player.discardSmartTransition(
         pending.transitionId,
         incomingReleasedByNative: true,
       );
     }
-    if (state == 'completed') {
-      _complete(pending, snapshot, prepareNext: false);
-    } else {
-      native.acknowledgeNativeSmartTransition(
-        transitionId: BigInt.from(pending.transitionId),
-      );
-      pending.terminal = true;
-      _pending = null;
-      _state = state;
-    }
+    native.acknowledgeNativeSmartTransition(
+      transitionId: BigInt.from(pending.transitionId),
+    );
+    pending.terminal = true;
+    _pending = null;
+    _state = state;
     return pending.committed;
   }
 
@@ -551,6 +611,7 @@ final class SmartTransitionCoordinator {
         'generation': pending.generation,
         'sourceGeneration': pending.sourceGeneration,
         'mode': plan['mode'],
+        'reason': plan['reason'],
         'confidence': plan['confidence'],
         'outgoingCueMs': plan['outgoing_cue_ms'],
         'incomingCueMs': plan['incoming_cue_ms'],
@@ -730,6 +791,11 @@ final class SmartTransitionCoordinator {
         'snapshot': jsonEncode(snapshot),
       },
     );
+    _player.releaseLateSmartTransition(
+      transitionId,
+      nativeStarted: _nativeStarted(snapshot),
+      incomingReleasedByNative: true,
+    );
     native.acknowledgeNativeSmartTransition(
       transitionId: BigInt.from(transitionId),
     );
@@ -757,9 +823,19 @@ final class SmartTransitionCoordinator {
     if (state == 'completed') {
       _complete(pending, snapshot, prepareNext: true);
     } else if (state == 'failed' || state == 'cancelled') {
+      final nativeStarted = _nativeStarted(snapshot);
+      if (nativeStarted) {
+        if (!pending.committed) {
+          _commitStarted(pending, snapshot);
+          if (!pending.committed) {
+            _player.forceAdoptSmartTransition(pending.transitionId);
+          }
+        }
+        _player.completeSmartTransition(pending.transitionId);
+      }
       _player.discardSmartTransition(
         pending.transitionId,
-        incomingReleasedByNative: true,
+        incomingReleasedByNative: !nativeStarted,
       );
       native.acknowledgeNativeSmartTransition(
         transitionId: BigInt.from(pending.transitionId),
@@ -829,7 +905,12 @@ final class SmartTransitionCoordinator {
         'committed': pending.committed,
       },
     );
-    if (!pending.committed) _commitStarted(pending, snapshot);
+    if (!pending.committed) {
+      _commitStarted(pending, snapshot);
+      if (!pending.committed) {
+        _player.forceAdoptSmartTransition(pending.transitionId);
+      }
+    }
     _player.completeSmartTransition(pending.transitionId);
     native.acknowledgeNativeSmartTransition(
       transitionId: BigInt.from(pending.transitionId),
@@ -967,8 +1048,7 @@ final class SmartTransitionCoordinator {
     );
     _lastNativeSnapshot = snapshot;
     final state = snapshot['state'] as String? ?? 'missing';
-    if (_hasStarted(state)) {
-      _commitStarted(pending, snapshot);
+    if (_hasStarted(state) || _nativeStarted(snapshot)) {
       _complete(pending, snapshot, prepareNext: false);
       return true;
     }
@@ -999,6 +1079,9 @@ final class SmartTransitionCoordinator {
 
   bool _hasStarted(String state) =>
       state == 'started' || state == 'completing' || state == 'completed';
+
+  bool _nativeStarted(Map<String, Object?> snapshot) =>
+      snapshot['outgoingDetached'] == true || snapshot['adopted'] == true;
 
   Map<String, Object?> _decodeMap(String value) {
     final decoded = jsonDecode(value);

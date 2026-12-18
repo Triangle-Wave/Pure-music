@@ -560,7 +560,7 @@ void main() {
 
     final result = await getLyricWithSourceFallback(
       _audio(),
-      ResultSource.ne,
+      [ResultSource.ne],
       loadSource: (source, _) async {
         attempted.add(source);
         return _lineLyric();
@@ -576,7 +576,7 @@ void main() {
 
     final result = await getLyricWithSourceFallback(
       _audio(),
-      ResultSource.ne,
+      [ResultSource.ne],
       loadSource: (source, _) async {
         attempted.add(source);
         return source == ResultSource.kugou ? _lineLyric() : null;
@@ -592,7 +592,7 @@ void main() {
 
     final result = await getLyricWithSourceFallback(
       _audio(),
-      ResultSource.qq,
+      [ResultSource.qq],
       loadSource: (source, _) async {
         attempted.add(source);
         return switch (source) {
@@ -614,7 +614,7 @@ void main() {
 
     final result = await getLyricWithSourceFallback(
       _audio(),
-      ResultSource.qq,
+      [ResultSource.qq],
       timeLimit: const Duration(milliseconds: 40),
       loadSource: (source, _) {
         attempted.add(source);
@@ -662,7 +662,7 @@ void main() {
 
     await getLyricWithSourceFallback(
       _audio(),
-      ResultSource.qq,
+      [ResultSource.qq],
       timeLimit: const Duration(seconds: 24),
       loadSource: (source, budget) async {
         if (source == ResultSource.qq) {

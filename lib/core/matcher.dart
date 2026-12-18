@@ -255,7 +255,7 @@ void _classifyPreferredResults(
     if (manualFallbacks.length < _preferredCandidateAttemptLimit) {
       manualFallbacks.add(result);
     }
-    final quality = _titleMatchQuality(audio.title, result.title);
+    final quality = _matchTitleQuality(audio, result.title);
     if (quality == 2 && _isCompatibleAggregateMatch(audio, result)) {
       exactCandidates.add(result);
     } else if (quality == 1 && _isCompatibleAggregateMatch(audio, result)) {
@@ -568,41 +568,102 @@ Duration _sourceFallbackBudget({
 Future<({Lyric lyric, ResultSource source, SongSearchResult? result})?>
 getLyricWithSourceFallback(
   Audio audio,
-  ResultSource preferredSource, {
+  List<ResultSource> sources, {
   OnlineSourceLyricLoader? loadSource,
   Duration timeLimit = _onlineSourceFallbackTimeLimit,
+  Duration hedgeDelay = const Duration(milliseconds: 1500),
 }) async {
-  if (timeLimit.compareTo(Duration.zero) <= 0) return null;
-  final sources = [
-    preferredSource,
-    for (final source in ResultSource.values)
-      if (source != preferredSource) source,
-  ];
+  if (timeLimit.compareTo(Duration.zero) <= 0 || sources.isEmpty) return null;
   final stopwatch = Stopwatch()..start();
+  // 前一个源迟迟没结果时，提前并行启动下一个源，避免一个死源拖住整段等待
+  const maxConcurrent = 2;
 
-  for (var index = 0; index < sources.length; index++) {
-    final remaining = _remainingDuration(timeLimit, stopwatch);
-    if (remaining == Duration.zero) break;
-    final sourcesRemaining = sources.length - index;
-    final source = sources[index];
-    final sourceBudget = _sourceFallbackBudget(
-      source: source,
-      isPreferred: index == 0,
-      sourcesRemaining: sourcesRemaining,
-      remaining: remaining,
-    );
-    if (sourceBudget == Duration.zero) break;
-    final found = await _lyricFromSource(
-      audio,
-      source,
-      sourceBudget,
-      loadSource,
-    );
-    if (found != null) return found;
+  final completer =
+      Completer<({Lyric lyric, ResultSource source, SongSearchResult? result})?>();
+  var nextIndex = 0;
+  var running = 0;
+  Timer? hedgeTimer;
+  Timer? limitTimer;
+
+  void finish(({Lyric lyric, ResultSource source, SongSearchResult? result})? result) {
+    if (completer.isCompleted) return;
+    hedgeTimer?.cancel();
+    limitTimer?.cancel();
+    completer.complete(result);
   }
 
-  log.onlineLyric.info('legacy', '[fallback] no usable online lyric');
-  return null;
+  late void Function() scheduleHedge;
+  late void Function() startNext;
+  late Future<void> Function(int index) runSource;
+
+  startNext = () {
+    if (completer.isCompleted || running >= maxConcurrent) return;
+    if (nextIndex >= sources.length) return;
+    final index = nextIndex++;
+    unawaited(runSource(index));
+  };
+
+  runSource = (index) async {
+    running++;
+    ({Lyric lyric, ResultSource source, SongSearchResult? result})? found;
+    try {
+      final remaining = _remainingDuration(timeLimit, stopwatch);
+      if (remaining > Duration.zero) {
+        final budget = _sourceFallbackBudget(
+          source: sources[index],
+          isPreferred: index == 0,
+          sourcesRemaining: sources.length - index,
+          remaining: remaining,
+        );
+        if (budget > Duration.zero) {
+          found = await _lyricFromSource(
+            audio,
+            sources[index],
+            budget,
+            loadSource,
+          );
+        }
+      }
+    } catch (_) {
+      found = null;
+    } finally {
+      running--;
+      if (!completer.isCompleted) {
+        log.onlineLyric.info(
+          'legacy',
+          '[fallback] ${sources[index]} ${found == null ? 'miss' : 'hit'} '
+          '${stopwatch.elapsedMilliseconds}ms',
+        );
+        if (found != null) {
+          finish(found);
+        } else {
+          startNext();
+          scheduleHedge();
+          if (running == 0 && nextIndex >= sources.length) finish(null);
+        }
+      }
+    }
+  };
+
+  scheduleHedge = () {
+    hedgeTimer?.cancel();
+    if (completer.isCompleted || nextIndex >= sources.length) return;
+    hedgeTimer = Timer(hedgeDelay, () {
+      startNext();
+      scheduleHedge();
+    });
+  };
+
+  limitTimer = Timer(timeLimit, () => finish(null));
+
+  startNext();
+  scheduleHedge();
+
+  final result = await completer.future;
+  if (result == null) {
+    log.onlineLyric.info('legacy', '[fallback] no usable online lyric');
+  }
+  return result;
 }
 
 Future<List<SongSearchResult>> _searchPreferredSource(
@@ -953,6 +1014,52 @@ int _artistMatchQuality(String audioArtist, String resultArtists) {
   return 0;
 }
 
+/// 无标签文件用文件名拆出的片段做匹配依据；标签可用时返回 null 走标签匹配
+///
+/// 未写标签时 Rust 端把文件名（含扩展名）当标题、歌手填 UNKNOWN，
+/// 所以标题等于文件名或等于去扩展名的文件名也算无标签。
+List<String>? _untaggedFileNameParts(Audio audio) {
+  final fileName = audio.path.split(RegExp(r'[/\\]')).last;
+  final stem = fileName.replaceAll(RegExp(r'\.[^.]+$'), '');
+  final rawTitle = audio.title.trim();
+  final looksUntagged =
+      rawTitle.isEmpty ||
+      rawTitle.toUpperCase() == 'UNKNOWN' ||
+      rawTitle == fileName ||
+      rawTitle == stem;
+  if (!looksUntagged) return null;
+  final parts = stem
+      .split(RegExp(r'\s*[-–—_|]\s*'))
+      .map(_cleanForSearch)
+      .where((part) => part.isNotEmpty && !RegExp(r'^[0-9 ]+$').hasMatch(part))
+      .toList(growable: false);
+  return parts.isEmpty ? null : parts;
+}
+
+List<String> _matchTitleParts(Audio audio) {
+  return _untaggedFileNameParts(audio) ?? [audio.title];
+}
+
+List<String> _matchArtistParts(Audio audio) {
+  final parts = _untaggedFileNameParts(audio);
+  if (parts == null) return [audio.artist];
+  final tagged = audio.artist.trim();
+  if (tagged.isEmpty || tagged.toUpperCase() == 'UNKNOWN') return parts;
+  return [...parts, tagged];
+}
+
+int _matchTitleQuality(Audio audio, String resultTitle) {
+  return _matchTitleParts(
+    audio,
+  ).map((part) => _titleMatchQuality(part, resultTitle)).reduce(max);
+}
+
+int _matchArtistQuality(Audio audio, String resultArtists) {
+  return _matchArtistParts(
+    audio,
+  ).map((part) => _artistMatchQuality(part, resultArtists)).reduce(max);
+}
+
 bool _isVersionDurationCompatible(Audio audio, SongSearchResult result) {
   final resultDuration = result.duration;
   if (audio.duration <= 0 || resultDuration == null || resultDuration <= 0) {
@@ -964,6 +1071,18 @@ bool _isVersionDurationCompatible(Audio audio, SongSearchResult result) {
 }
 
 bool _isCompatibleAggregateMatch(Audio audio, SongSearchResult result) {
+  final untaggedParts = _untaggedFileNameParts(audio);
+  if (untaggedParts != null) {
+    final titleQuality = _matchTitleQuality(audio, result.title);
+    if (titleQuality == 0) return false;
+    final artistQuality = _matchArtistQuality(audio, result.artists);
+    if (titleQuality == 2 && artistQuality == 2) return true;
+    if (artistQuality != 2) {
+      return titleQuality == 2 && _durationMatchQuality(audio, result) >= 3;
+    }
+    return _isVersionDurationCompatible(audio, result);
+  }
+
   final titleQuality = _titleMatchQuality(audio.title, result.title);
   if (_normalizeExactMatchText(audio.title).isEmpty || titleQuality == 0) {
     return false;
@@ -996,16 +1115,16 @@ int _compareMatchCandidates(
   SongSearchResult a,
   SongSearchResult b,
 ) {
-  final titleQualityComparison = _titleMatchQuality(
-    audio.title,
+  final titleQualityComparison = _matchTitleQuality(
+    audio,
     b.title,
-  ).compareTo(_titleMatchQuality(audio.title, a.title));
+  ).compareTo(_matchTitleQuality(audio, a.title));
   if (titleQualityComparison != 0) return titleQualityComparison;
 
-  final artistQualityComparison = _artistMatchQuality(
-    audio.artist,
+  final artistQualityComparison = _matchArtistQuality(
+    audio,
     b.artists,
-  ).compareTo(_artistMatchQuality(audio.artist, a.artists));
+  ).compareTo(_matchArtistQuality(audio, a.artists));
   if (artistQualityComparison != 0) return artistQualityComparison;
 
   final durationQualityComparison = _durationMatchQuality(
@@ -1035,7 +1154,29 @@ double _computeScore(
   String album, {
   int? duration,
 }) {
-  if (title.trim().isEmpty || audio.title.trim().isEmpty) return -1.0;
+  if (title.trim().isEmpty) return -1.0;
+  if (_untaggedFileNameParts(audio) != null) {
+    // 无标签：文件名片段轮流当歌名和歌手算一遍，取最高分
+    final titleParts = _matchTitleParts(audio);
+    final artistParts = _matchArtistParts(audio);
+    var best = -1.0;
+    for (final titlePart in titleParts) {
+      for (final artistPart in artistParts) {
+        final score = scoreLyricMatch(
+          title: titlePart,
+          artist: artistPart == titlePart ? '' : artistPart,
+          album: audio.album,
+          candidateTitle: title,
+          candidateArtist: artists,
+          candidateAlbum: album,
+          audioDurationSeconds: audio.duration,
+          candidateDurationSeconds: duration,
+        ).score;
+        if (score > best) best = score;
+      }
+    }
+    return best;
+  }
   return scoreLyricMatch(
     title: audio.title,
     artist: audio.artist,
@@ -1356,16 +1497,22 @@ List<String> buildOnlineLyricSearchQueries(Audio audio) {
 
   final rawTitle = audio.title.trim();
 
-  if (rawTitle.isEmpty || rawTitle == 'UNKNOWN') {
-    // 从文件路径提取文件名作为后备
-    final fileName = audio.path
-        .split(RegExp(r'[/\\]'))
-        .last
-        .replaceAll(RegExp(r'\.[^.]+$'), '');
-    if (fileName.isNotEmpty) {
-      queries.add(_cleanForSearch(fileName));
+  final untaggedParts = _untaggedFileNameParts(audio);
+  if (untaggedParts != null) {
+    // 无标签：文件名片段既可能是歌名也可能是歌手，都搜一遍
+    queries.addAll(untaggedParts);
+    if (untaggedParts.length > 1) {
+      queries.add(untaggedParts.join(' '));
     }
-    return queries;
+    // 标题恰好等于文件名时歌手仍可能是有效标签，带上它提高命中率
+    final taggedArtist = _cleanArtistsForSearch(audio);
+    if (taggedArtist.isNotEmpty && taggedArtist != 'UNKNOWN') {
+      for (final part in untaggedParts) {
+        if (part == taggedArtist) continue;
+        queries.add('$part $taggedArtist');
+      }
+    }
+    return queries.toSet().take(5).toList();
   }
 
   final cleanTitles = <String>{
@@ -1393,7 +1540,40 @@ List<String> buildOnlineLyricSearchQueries(Audio audio) {
   return queries.toSet().take(5).toList();
 }
 
-Future<List<SongSearchResult>> uniSearch(Audio audio) async {
+ResultSource? _uniSourceForLyricSource(LyricSourceType type) {
+  switch (type) {
+    case LyricSourceType.qq:
+      return ResultSource.qq;
+    case LyricSourceType.kugou:
+      return ResultSource.kugou;
+    case LyricSourceType.ne:
+      return ResultSource.ne;
+    case LyricSourceType.amll:
+      return ResultSource.amll;
+    case LyricSourceType.local:
+      return null;
+  }
+}
+
+/// 只查传入的歌词源；某个源先返回就先通过 [onProgress] 给出一版结果，
+/// 轮次结束后再用校验过的结果收口。关闭弹窗时用 [isCancelled] 停止回调。
+Future<List<SongSearchResult>> uniSearch(
+  Audio audio, {
+  Set<LyricSourceType>? lyricSources,
+  void Function(List<SongSearchResult>)? onProgress,
+  bool Function()? isCancelled,
+}) async {
+  final allowed = <ResultSource>[];
+  if (lyricSources == null) {
+    allowed.addAll(ResultSource.values);
+  } else {
+    for (final type in lyricSources) {
+      final source = _uniSourceForLyricSource(type);
+      if (source != null && !allowed.contains(source)) allowed.add(source);
+    }
+  }
+  if (allowed.isEmpty) return [];
+
   final searchQueries = buildOnlineLyricSearchQueries(audio);
   if (searchQueries.isEmpty) {
     log.onlineLyric.warn('legacy', 'uniSearch: no valid search queries');
@@ -1401,20 +1581,54 @@ Future<List<SongSearchResult>> uniSearch(Audio audio) async {
   }
 
   final bestBySource = <ResultSource, SongSearchResult>{};
+  final provisionalBySource = <ResultSource, SongSearchResult>{};
+  List<SongSearchResult> snapshot() {
+    final merged = <ResultSource, SongSearchResult>{
+      ...provisionalBySource,
+      ...bestBySource,
+    };
+    return merged.values.toList()..sort((a, b) => b.score.compareTo(a.score));
+  }
+
+  void emit() {
+    if (isCancelled?.call() == true) return;
+    onProgress?.call(snapshot());
+  }
+
   final stopwatch = Stopwatch()..start();
+  var activeRound = -1;
   for (int i = 0; i < searchQueries.length; i++) {
+    if (isCancelled?.call() == true) break;
     if (_remainingDuration(_unifiedSearchTimeLimit, stopwatch) ==
         Duration.zero) {
       break;
     }
+    activeRound = i;
+    provisionalBySource.clear();
     await _uniSearchQueryRound(
       searchQueries[i],
       audio,
       i,
       bestBySource,
       stopwatch,
+      allowed,
+      onSourceArrived: (source, list) {
+        if (activeRound != i) return;
+        if (bestBySource.containsKey(source)) return;
+        SongSearchResult? best;
+        for (final item in list) {
+          if (best == null || item.score > best.score) best = item;
+        }
+        if (best == null) return;
+        provisionalBySource[source] = best;
+        emit();
+      },
     );
-    if (bestBySource.length == ResultSource.values.length) {
+    activeRound = -1;
+    provisionalBySource.clear();
+    if (isCancelled?.call() == true) break;
+    emit();
+    if (bestBySource.length == allowed.length) {
       log.onlineLyric.debug(
         'legacy',
         '=== uniSearch resolved every source on query #${i + 1} ===',
@@ -1429,7 +1643,7 @@ Future<List<SongSearchResult>> uniSearch(Audio audio) async {
     'legacy',
     '=== uniSearch done: ${result.length} results, best=${result.isNotEmpty ? result.first.score : 0} ===',
   );
-  return result.take(ResultSource.values.length).toList();
+  return result.take(allowed.length).toList();
 }
 
 Future<void> _uniSearchQueryRound(
@@ -1438,7 +1652,9 @@ Future<void> _uniSearchQueryRound(
   int queryIndex,
   Map<ResultSource, SongSearchResult> bestBySource,
   Stopwatch stopwatch,
-) async {
+  List<ResultSource> sources, {
+  void Function(ResultSource, List<SongSearchResult>)? onSourceArrived,
+}) async {
   var remaining = _remainingDuration(_unifiedSearchTimeLimit, stopwatch);
   if (remaining == Duration.zero) return;
   log.onlineLyric.debug('legacy', '=== uniSearch query #${queryIndex + 1} ===');
@@ -1448,6 +1664,8 @@ Future<void> _uniSearchQueryRound(
     min(5, max(1, remaining.inSeconds)),
     remaining,
     queryIndex,
+    sources,
+    onSourceArrived: onSourceArrived,
   );
   remaining = _remainingDuration(_unifiedSearchTimeLimit, stopwatch);
   if (remaining == Duration.zero) return;
@@ -1468,36 +1686,60 @@ Future<List<List<SongSearchResult>>> _uniSearchSourceResults(
   int searchSeconds,
   Duration remaining,
   int queryIndex,
-) {
+  List<ResultSource> sources, {
+  void Function(ResultSource, List<SongSearchResult>)? onSourceArrived,
+}) {
   const int perSourceSearchLimit = 6;
-  return Future.wait([
-    _searchKugouWithTimeout(
-      searchQuery,
-      audio,
-      searchSeconds,
-      perSourceSearchLimit,
-    ),
-    _searchQQWithTimeout(
-      searchQuery,
-      audio,
-      searchSeconds,
-      perSourceSearchLimit,
-    ),
-    _searchNEWithTimeout(
-      searchQuery,
-      audio,
-      searchSeconds,
-      perSourceSearchLimit,
-    ),
-    _searchAMLLWithTimeout(searchQuery, audio, searchSeconds, _amllSearchLimit),
-  ], eagerError: false).timeout(
+  final futures = <ResultSource, Future<List<SongSearchResult>>>{
+    if (sources.contains(ResultSource.kugou))
+      ResultSource.kugou: _searchKugouWithTimeout(
+        searchQuery,
+        audio,
+        searchSeconds,
+        perSourceSearchLimit,
+      ),
+    if (sources.contains(ResultSource.qq))
+      ResultSource.qq: _searchQQWithTimeout(
+        searchQuery,
+        audio,
+        searchSeconds,
+        perSourceSearchLimit,
+      ),
+    if (sources.contains(ResultSource.ne))
+      ResultSource.ne: _searchNEWithTimeout(
+        searchQuery,
+        audio,
+        searchSeconds,
+        perSourceSearchLimit,
+      ),
+    if (sources.contains(ResultSource.amll))
+      ResultSource.amll: _searchAMLLWithTimeout(
+        searchQuery,
+        audio,
+        searchSeconds,
+        _amllSearchLimit,
+      ),
+  };
+  for (final entry in futures.entries) {
+    entry.value.then(
+      (list) {
+        if (list.isNotEmpty) onSourceArrived?.call(entry.key, list);
+      },
+      onError: (Object _) {},
+    );
+  }
+  final empty = List<List<SongSearchResult>>.generate(
+    futures.length,
+    (_) => <SongSearchResult>[],
+  );
+  return Future.wait(futures.values, eagerError: false).timeout(
     _shorterDuration(remaining, const Duration(seconds: 6)),
     onTimeout: () {
       log.onlineLyric.warn(
         'legacy',
         'uniSearch query #${queryIndex + 1} timed out',
       );
-      return <List<SongSearchResult>>[[], [], [], []];
+      return empty;
     },
   );
 }

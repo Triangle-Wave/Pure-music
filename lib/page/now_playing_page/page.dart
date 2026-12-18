@@ -20,6 +20,7 @@ import 'package:pure_music/core/color_extraction.dart';
 import 'package:pure_music/core/collection_link_target.dart';
 import 'package:pure_music/core/list_action_state.dart';
 import 'package:pure_music/core/memory_monitor.dart';
+import 'package:pure_music/core/perf_probe.dart';
 import 'package:pure_music/core/now_playing_perf_probe.dart';
 import 'package:pure_music/core/sleep_blocker.dart';
 import 'package:pure_music/core/theme.dart';
@@ -57,7 +58,6 @@ import 'package:pure_music/play_service/play_service.dart';
 import 'package:pure_music/native/bass/bass_player.dart';
 import 'package:pure_music/native/rust/api/tag_reader.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
@@ -136,6 +136,12 @@ double _responsiveNowPlayingCoverSize({
 // 沉浸模式封面下方区域高度（24 间距 + 进度条 40）
 const _immersiveCoverBelowHeight = 64.0;
 
+// 播放页顶栏高度，侧边切换条的悬停底色从这下面开始
+const nowPlayingTopChromeHeight = 56.0;
+
+// 切歌封面过渡时长。过渡期间不解码高清封面、不取色，结束后再补。
+const _coverSwitchDuration = Duration(milliseconds: 500);
+
 // 普通横屏模式下信息区底部控制区高度（进度条约40 + 控制行64 + 底部留白12）。
 // 两种横屏模式的封面垂直居中于整个窗口：普通模式从信息区中心下移该值的一半，
 // 沉浸模式从整列中心下移封面下方区域的一半，两者落点一致。
@@ -176,6 +182,7 @@ class _NowPlayingPageState extends State<NowPlayingPage> {
   bool _lastImmersive = false;
   bool _routeReady = false;
   bool _sessionShown = true;
+  bool _backgroundIdle = false;
   bool _backgroundUsesCachedLargeCover = false;
   late final Listenable _backgroundListenable;
   Color? _dominantColor;
@@ -218,7 +225,8 @@ class _NowPlayingPageState extends State<NowPlayingPage> {
     }
   }
 
-  void _scheduleCoverDetails() {
+  void _scheduleCoverDetails({Duration delay = MotionDuration.xFast}) {
+    if (!PerfLayers.cover) return;
     _coverDebounceTimer?.cancel();
     final path = _nowPlayingCoverPath;
     if (!_routeReady || path == null) return;
@@ -229,13 +237,11 @@ class _NowPlayingPageState extends State<NowPlayingPage> {
     }
     final token = _coverRequestToken;
 
-    _coverDebounceTimer = Timer(
-      MotionDuration.xFast,
-      () => _loadCoverDetails(token, path),
-    );
+    _coverDebounceTimer = Timer(delay, () => _loadCoverDetails(token, path));
   }
 
   Future<void> _loadCoverDetails(int token, String path) async {
+    if (!PerfLayers.cover) return;
     final audio = playbackService.nowPlaying;
     if (audio == null || _isCoverRequestStale(token, path)) return;
     final modified = audio.modified;
@@ -318,11 +324,13 @@ class _NowPlayingPageState extends State<NowPlayingPage> {
       _preExtractedPalette = palette;
       _palettePath = path;
       _colorService.cachePaletteForPath(path, palette, modified: modified);
-      ThemeProvider.instance.applySeedColorDirectly(
-        palette.first,
-        path,
-        modified: modified,
-      );
+      if (PerfLayers.theme) {
+        ThemeProvider.instance.applySeedColorDirectly(
+          palette.first,
+          path,
+          modified: modified,
+        );
+      }
       return;
     }
     if (bytes == null) {
@@ -360,7 +368,56 @@ class _NowPlayingPageState extends State<NowPlayingPage> {
       if (!mounted || playbackService.nowPlaying?.path != path) return;
       MemoryMonitorService.instance.trimAfterSongChange();
     });
-    _scheduleCoverDetails();
+    // 高清解码等过渡结束；取色用 160px 低清图，开销小，立即做，
+    // 让背景换色与封面过渡同时展开，不再落后近一秒。
+    _loadCoverPaletteOnly(_coverRequestToken, path);
+  }
+
+  Future<void> _loadCoverPaletteOnly(int token, String path) async {
+    if (!PerfLayers.cover) return;
+    final audio = playbackService.nowPlaying;
+    if (audio == null || _isCoverRequestStale(token, path)) return;
+    final modified = audio.modified;
+    final cachedPalette = _colorService.getCachedPaletteForPath(
+      path,
+      modified: modified,
+    );
+    if (cachedPalette != null && cachedPalette.isNotEmpty) {
+      // 调色板缓存命中时走完整加载补齐 160px 字节即可，不需要单独处理。
+      _scheduleCoverDetails(delay: MotionDuration.xFast);
+      return;
+    }
+    developer.Timeline.startSync('cover.extractColors');
+    late final List<int> rustColors;
+    try {
+      final result = await getPictureAndColors(
+        path: path,
+        width: 160,
+        height: 160,
+        numColors: 8,
+      );
+      rustColors = result.$2;
+    } finally {
+      developer.Timeline.finishSync();
+    }
+    if (_isCoverRequestStale(token, path)) return;
+    if (rustColors.isNotEmpty) {
+      final palette = rustColors.map((argb) => Color(argb)).toList();
+      _dominantColor = palette.first;
+      _preExtractedPalette = palette;
+      _palettePath = path;
+      _colorService.cachePaletteForPath(path, palette, modified: modified);
+      if (PerfLayers.theme) {
+        ThemeProvider.instance.applySeedColorDirectly(
+          palette.first,
+          path,
+          modified: modified,
+        );
+      }
+      if (mounted) setState(() {});
+    }
+    // 高清封面和 160px 字节仍等过渡结束再补。
+    _scheduleCoverDetails(delay: _coverSwitchDuration);
   }
 
   void _clearCoverIfNeeded() {
@@ -368,7 +425,8 @@ class _NowPlayingPageState extends State<NowPlayingPage> {
     _coverDebounceTimer?.cancel();
     _songChangeTrimTimer?.cancel();
     _coverRequestToken++;
-    PaintingBinding.instance.imageCache.clear();
+    // 不再整批清 imageCache：清掉的是全应用已解码图片，曲库列表会整屏失忆。
+    // 这里只需丢弃本页自己的封面引用，引擎 LRU 自会回收不再显示的图。
     setState(() {
       _nowPlayingCoverPath = null;
       _nowPlayingCoverBytes = null;
@@ -445,6 +503,8 @@ class _NowPlayingPageState extends State<NowPlayingPage> {
   @override
   void initState() {
     super.initState();
+    // 供自动化测试判定播放页是否真的挂载
+    log.app.info('legacy', '[nav] page=nowplaying-enter');
     SleepBlocker.instance.setPageVisible(true);
     SleepBlocker.instance.reevaluate();
     _backgroundListenable = Listenable.merge([
@@ -491,6 +551,7 @@ class _NowPlayingPageState extends State<NowPlayingPage> {
 
   @override
   void dispose() {
+    log.app.info('legacy', '[nav] page=nowplaying-exit');
     SleepBlocker.instance.setPageVisible(false);
     SleepBlocker.instance.reevaluate();
     playbackService.nowPlayingNotifier.removeListener(updateCover);
@@ -505,23 +566,33 @@ class _NowPlayingPageState extends State<NowPlayingPage> {
     _routeReadyNotifier.dispose();
     _routeAnimation?.removeStatusListener(_onRouteAnimationStatus);
     CoverImageCache.instance.trimMemory(keepPath: _nowPlayingCoverPath);
+    MemoryMonitorService.instance.trimLeftNowPlayingPage();
     super.dispose();
   }
 
   Widget _buildBackground(Brightness brightness) {
-    return RepaintBoundary(
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          ColoredBox(color: _neutralBackgroundColor(brightness)),
+    // 不再单独成层：同帧脏层越多，引擎每帧的临时分配越多
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        ColoredBox(color: _neutralBackgroundColor(brightness)),
+        if (PerfLayers.background)
+          // 背景自己按 24fps 更新；不加这层隔离，页面里任何 ticker 触发重绘
+          // 都会把全屏 shader 一起重画，实际变成按刷新率满帧绘制。
           RepaintBoundary(
             child: ListenableBuilder(
-              listenable: _backgroundListenable,
-              builder: (context, _) => _flowBackground(brightness),
+              listenable: Listenable.merge([
+                _backgroundListenable,
+                WindowRenderGate.instance.backgroundIdle,
+              ]),
+              builder: (context, _) {
+                _backgroundIdle =
+                    WindowRenderGate.instance.backgroundIdle.value;
+                return _flowBackground(brightness);
+              },
             ),
           ),
-        ],
-      ),
+      ],
     );
   }
 
@@ -533,7 +604,9 @@ class _NowPlayingPageState extends State<NowPlayingPage> {
         dominantColor: _dominantColor,
         spectrumStream: playbackService.spectrumStream,
         enableAnimation: nowPlayingDynamicFlowingLightNotifier.value,
-        isVisible: _sessionShown,
+        // 失焦 30 秒后窗口多半被完全挡住，装饰动画照跑只是白烧 GPU；
+        // 按不可见处理卸掉动画，回前台立即恢复。
+        isVisible: _sessionShown && !_backgroundIdle,
         playerState: playbackService.playerStateNotifier.value,
         playerStateListenable: playbackService.playerStateNotifier,
         flowSpeed: 1.0,
@@ -652,7 +725,7 @@ class _NowPlayingPageState extends State<NowPlayingPage> {
       top: 0,
       left: 0,
       right: 0,
-      height: 56.0,
+      height: nowPlayingTopChromeHeight,
       child: SafeArea(
         bottom: false,
         child: Padding(
@@ -1338,6 +1411,7 @@ class _NowPlayingVolDspSliderState extends State<_NowPlayingVolDspSlider> {
     };
     playbackService.nowPlayingNotifier.addListener(_nowPlayingListener);
     systemVolumeService.ensureBound();
+    systemVolumeService.setUiVisible(true);
     dragSystemVol.value = systemVolumeService.volume.value;
     _systemVolValueListener = () {
       if (!mounted || isSystemDragging) return;
@@ -1403,6 +1477,7 @@ class _NowPlayingVolDspSliderState extends State<_NowPlayingVolDspSlider> {
     }
     dragSystemVol.dispose();
     dragVolDsp.dispose();
+    systemVolumeService.setUiVisible(false);
     super.dispose();
   }
 
@@ -2419,8 +2494,10 @@ class _NowPlayingSliderState extends State<_NowPlayingSlider>
   late final VoidCallback _nowPlayingListener;
   late final VoidCallback _positionSyncListener;
   Timer? _positionSyncTimer;
-  Ticker? _progressTicker;
+  Timer? _progressTimer;
+  final Stopwatch _progressClock = Stopwatch();
   Duration _lastProgressTickElapsed = Duration.zero;
+  static const _progressTickInterval = Duration(milliseconds: 50); // ~20fps
   int _lastPositionMs = -1;
   // 非波浪模式下按「滑块位移像素」节流 livePosition 写入：
   // 轨道宽数百像素、曲目数分钟时每帧位移约 0.07px，低于 0.5px 不写 notifier，
@@ -2464,13 +2541,28 @@ class _NowPlayingSliderState extends State<_NowPlayingSlider>
       if (mounted) setState(() {});
     };
     _positionSyncListener = () {
+      // 窗口看不见时播放位置同步不改画面，跳掉以免每秒排一次帧。
+      if (!_progressDriversEnabled) return;
       _lastProgressTickElapsed = Duration.zero;
       _lastWavyTick = null;
       _syncFromNative(force: true);
     };
     _playbackService.nowPlayingNotifier.addListener(_nowPlayingListener);
     _playbackService.positionSyncNotifier.addListener(_positionSyncListener);
+    WindowRenderGate.instance.framesEnabled.addListener(_onWindowFramesChanged);
+    WindowRenderGate.instance.backgroundIdle.addListener(_onWindowFramesChanged);
   }
+
+  void _onWindowFramesChanged() {
+    _syncWavyAnimation(_playbackService.playerState);
+    _syncProgressDriver(_playbackService.playerState);
+  }
+
+  /// 进度条这两个定时器不吃 TickerMode：最小化/托盘靠 framesEnabled，
+  /// 整窗被盖住靠 backgroundIdle，两条都要停。
+  bool get _progressDriversEnabled =>
+      WindowRenderGate.instance.framesEnabled.value &&
+      !WindowRenderGate.instance.backgroundIdle.value;
 
   @override
   void didChangeDependencies() {
@@ -2495,7 +2587,7 @@ class _NowPlayingSliderState extends State<_NowPlayingSlider>
     final enabled = AppSettings.instance.wavyBarEnabledModes.contains(
       widget.mode,
     );
-    // 波浪不再自己跑 ticker，改由进度 ticker 逐帧推进相位
+    // 波浪不再自己跑 ticker，改由进度 ticker 按 ~20fps 推进相位
     final shouldRun = enabled && state == PlayerState.playing;
     if (shouldRun == _wavyActive) return;
     _wavyActive = shouldRun;
@@ -2503,12 +2595,20 @@ class _NowPlayingSliderState extends State<_NowPlayingSlider>
   }
 
   void _syncProgressDriver(PlayerState state) {
+    if (!_progressDriversEnabled) {
+      _positionSyncTimer?.cancel();
+      _positionSyncTimer = null;
+      _stopProgressTimer();
+      _wavyActive = false;
+      _lastWavyTick = null;
+      return;
+    }
     _syncFromNative(force: true);
     _isPlaying = state == PlayerState.playing;
     if (!_isPlaying) {
       _positionSyncTimer?.cancel();
       _positionSyncTimer = null;
-      _progressTicker?.stop();
+      _stopProgressTimer();
       return;
     }
     _positionSyncTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
@@ -2518,11 +2618,22 @@ class _NowPlayingSliderState extends State<_NowPlayingSlider>
   }
 
   void _startProgressTicker() {
-    if (_progressTicker?.isActive == true) return;
+    if (_progressTimer != null) return;
     _lastProgressTickElapsed = Duration.zero;
     _lastWavyTick = null;
-    _progressTicker ??= createTicker(_onProgressTick);
-    _progressTicker!.start();
+    _progressClock
+      ..reset()
+      ..start();
+    _progressTimer = Timer.periodic(
+      _progressTickInterval,
+      (_) => _onProgressTick(_progressClock.elapsed),
+    );
+  }
+
+  void _stopProgressTimer() {
+    _progressTimer?.cancel();
+    _progressTimer = null;
+    _progressClock.stop();
   }
 
   void _onProgressTick(Duration elapsed) {
@@ -2536,6 +2647,8 @@ class _NowPlayingSliderState extends State<_NowPlayingSlider>
       _lastProgressTickElapsed = elapsed;
       return;
     }
+    // 定时器本身就按 ~20fps 触发，再叠加一次间隔过滤会把一半 tick 丢掉，
+    // 进度按 47/94ms 交替跳。这里只用真实间隔推进位置。
     final delta = elapsed - _lastProgressTickElapsed;
     _lastProgressTickElapsed = elapsed;
     if (delta <= Duration.zero) return;
@@ -2566,7 +2679,7 @@ class _NowPlayingSliderState extends State<_NowPlayingSlider>
   void _advanceWavyBar(Duration elapsed) {
     if (!_wavyActive) return;
     final last = _lastWavyTick;
-    final delta = last == null ? Duration.zero : elapsed - last;
+    final delta = last == null ? _progressTickInterval : elapsed - last;
     _lastWavyTick = elapsed;
     if (delta <= Duration.zero) return;
     final step = delta.inMicroseconds / _wavyCycle.inMicroseconds;
@@ -2607,11 +2720,15 @@ class _NowPlayingSliderState extends State<_NowPlayingSlider>
   @override
   void dispose() {
     _positionSyncTimer?.cancel();
-    _progressTicker?.dispose();
+    _stopProgressTimer();
     AppSettings.rebuildNotifier.removeListener(_settingsListener);
     _playbackService.playerStateNotifier.removeListener(_playerStateListener);
     _playbackService.nowPlayingNotifier.removeListener(_nowPlayingListener);
     _playbackService.positionSyncNotifier.removeListener(_positionSyncListener);
+    WindowRenderGate.instance.framesEnabled.removeListener(_onWindowFramesChanged);
+    WindowRenderGate.instance.backgroundIdle.removeListener(
+      _onWindowFramesChanged,
+    );
     dragPosition.dispose();
     livePosition.dispose();
     livePositionSeconds.dispose();
@@ -2997,8 +3114,9 @@ class _ProgressSliderPainter extends CustomPainter {
   final Paint _paint = Paint()
     ..strokeCap = StrokeCap.round
     ..style = PaintingStyle.fill;
-  final Paint _thumbGlowPaint = Paint()
-    ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 3);
+  // 光晕用径向渐变画，不用 MaskFilter.blur：模糊遮罩每帧都要重新生成，
+  // 播放时进度条 60fps 重绘会持续吃内存。
+  final Paint _thumbGlowPaint = Paint();
   final Path _wavePath = Path();
 
   _ProgressSliderPainter({
@@ -3072,13 +3190,22 @@ class _ProgressSliderPainter extends CustomPainter {
     _paint
       ..shader = null
       ..color = color;
-    _thumbGlowPaint.color = glowColor.withValues(alpha: 0.15);
-    canvas.drawCircle(
-      Offset(activeWidth, centerY),
-      thumbRadius - 1,
-      _thumbGlowPaint,
-    );
+    _paintThumbGlow(canvas, Offset(activeWidth, centerY));
     canvas.drawCircle(Offset(activeWidth, centerY), thumbRadius, _paint);
+  }
+
+  void _paintThumbGlow(Canvas canvas, Offset center) {
+    final radius = (thumbRadius - 1) * 2.4;
+    _thumbGlowPaint
+      ..maskFilter = null
+      ..shader = RadialGradient(
+        colors: [
+          glowColor.withValues(alpha: 0.35),
+          glowColor.withValues(alpha: 0),
+        ],
+      ).createShader(Rect.fromCircle(center: center, radius: radius));
+    canvas.drawCircle(center, radius, _thumbGlowPaint);
+    _thumbGlowPaint.shader = null;
   }
 
   void _paintWavy(Canvas canvas, Size size, double fraction, double phase) {
@@ -3108,9 +3235,8 @@ class _ProgressSliderPainter extends CustomPainter {
 
     paint
       ..style = PaintingStyle.fill
-      ..color = glowColor.withValues(alpha: 0.15)
-      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 3);
-    canvas.drawCircle(Offset(activeWidth, centerY), thumbRadius - 1, paint);
+      ..color = glowColor;
+    _paintThumbGlow(canvas, Offset(activeWidth, centerY));
 
     paint
       ..shader = null
@@ -3155,35 +3281,50 @@ class _ProgressSliderPainter extends CustomPainter {
 
 const _playbackCoverRotationPeriod = Duration(seconds: 24);
 
+/// 圆形封面的角度记忆。
+/// 角度由 ticker 按帧累加，窗口被挡住、调整尺寸时 ticker 会停且不补时间，
+/// 所以它和播放进度本来就不严格同步。组件重建（进/出沉浸模式、页面重开）
+/// 一律接着上一帧的实时角度转；按播放进度重算的话，两种情况一对不上，
+/// 封面就会跳一下。
 class _PlaybackCoverRotationMemory {
   static String? _path;
-  static double _offsetTurns = 0.0;
+  static double _lastTurns = 0.0;
   static int _generation = 0;
+  static bool _initialized = false;
 
   static double initialTurns({
     required String? path,
     required double position,
   }) {
-    final baseTurns = _positionTurns(position);
-    if (_path != path) {
+    if (!_initialized) {
+      // 进程内第一次挂载：角度跟播放位置走，起点随便定，看不出差别
+      _initialized = true;
       _path = path;
-      _offsetTurns = 0.0;
+      _generation++;
+      _lastTurns = _wrapTurns(_positionTurns(position));
+      return _lastTurns;
+    }
+    if (_path != path) {
+      // 切歌：从上一个封面当前角度接着转，不跳回 0
+      _path = path;
       _generation++;
     }
-    return _wrapTurns(baseTurns + _offsetTurns);
+    return _lastTurns;
   }
 
   static int get generation => _generation;
 
-  static void remember({
-    required String path,
-    required double position,
-    required double turns,
-    required int generation,
-  }) {
-    if (_path != path || _generation != generation) return;
+  /// 记录当前角度，供组件重建、切歌时接续
+  static void track({required double turns, required int generation}) {
+    if (generation != _generation) return;
+    _lastTurns = _wrapTurns(turns);
+  }
+
+  /// 同一组件换了曲目时接续当前角度
+  static void adopt({required String? path, required double turns}) {
     _path = path;
-    _offsetTurns = _wrapTurns(turns - _positionTurns(position));
+    _lastTurns = _wrapTurns(turns);
+    _generation++;
   }
 
   static double _positionTurns(double position) {
@@ -3218,6 +3359,11 @@ class _PlaybackCoverMotionState extends State<_PlaybackCoverMotion>
   static const _pausedCoverScale = 0.88;
   static const _pauseSettleDuration = Duration(milliseconds: 180);
   static const _pauseSettleTurns = 0.018;
+  // 旋转是慢速装饰动画，30fps 推进即可，不必按屏幕刷新率跑
+  // Windows 上定时器按 15.625ms 粒度落点，33ms 请求实际约 31.25ms
+  static const _rotationTickInterval = Duration(milliseconds: 33);
+  // 窗口调整、后台超过 30 秒会停掉 ticker；恢复后不把停掉的时间一次补进来
+  static const _rotationMaxStep = Duration(milliseconds: 200);
 
   final playback = PlayService.instance.playbackService;
   late final AnimationController _rotationController;
@@ -3225,11 +3371,33 @@ class _PlaybackCoverMotionState extends State<_PlaybackCoverMotion>
   bool _reduceMotion = false;
   bool _isSettling = false;
   int _rotationMemoryGeneration = 0;
-  Ticker? _rotationTicker;
+  Timer? _rotationTimer;
+  final Stopwatch _rotationClock = Stopwatch();
   Duration? _lastRotationTick;
   bool? _tickerModeEnabled;
 
-  bool get _isPlaying => _playerState == PlayerState.playing;
+  bool get _rotationCanContinue =>
+      _playerState == PlayerState.playing ||
+      (_playerState == PlayerState.stalled &&
+          playback.nowPlayingChangedRecently);
+
+  /// 最小化/托盘/整窗被盖住时和 TickerMode 一样停表，恢复后再接上。
+  bool get _windowTickersEnabled {
+    final gate = WindowRenderGate.instance;
+    return gate.framesEnabled.value && !gate.backgroundIdle.value;
+  }
+
+  void _onWindowGateChanged() {
+    if (!mounted) return;
+    _syncRotation(immediate: false);
+  }
+
+  void _onRotationValueChanged() {
+    _PlaybackCoverRotationMemory.track(
+      turns: _rotationController.value,
+      generation: _rotationMemoryGeneration,
+    );
+  }
 
   @override
   void initState() {
@@ -3244,8 +3412,11 @@ class _PlaybackCoverMotionState extends State<_PlaybackCoverMotion>
       duration: _playbackCoverRotationPeriod,
       value: initialTurns,
     );
+    _rotationController.addListener(_onRotationValueChanged);
     _playerState = playback.playerStateNotifier.value;
     playback.playerStateNotifier.addListener(_onPlayerStateChanged);
+    WindowRenderGate.instance.framesEnabled.addListener(_onWindowGateChanged);
+    WindowRenderGate.instance.backgroundIdle.addListener(_onWindowGateChanged);
     _syncRotation(immediate: true);
   }
 
@@ -3276,14 +3447,14 @@ class _PlaybackCoverMotionState extends State<_PlaybackCoverMotion>
   }
 
   void _syncRotation({required bool immediate}) {
-    if (!widget.rotate || _reduceMotion) {
+    if (!widget.rotate || _reduceMotion || !_windowTickersEnabled) {
       _stopRotationTicker();
       _rotationController.stop(canceled: false);
       _isSettling = false;
       return;
     }
 
-    if (_isPlaying) {
+    if (_rotationCanContinue) {
       if (_isSettling) {
         _rotationController.stop(canceled: false);
         _isSettling = false;
@@ -3292,7 +3463,7 @@ class _PlaybackCoverMotionState extends State<_PlaybackCoverMotion>
       return;
     }
 
-    final rotating = _rotationTicker?.isActive == true;
+    final rotating = _rotationTimer != null;
     if (!rotating || _isSettling) return;
     _stopRotationTicker();
     _rotationController.stop(canceled: false);
@@ -3312,22 +3483,32 @@ class _PlaybackCoverMotionState extends State<_PlaybackCoverMotion>
   }
 
   void _startRotationTicker() {
-    if (_rotationTicker?.isActive == true) return;
+    if (_rotationTimer != null) return;
     _lastRotationTick = null;
-    _rotationTicker ??= createTicker(_onRotationTick);
-    _rotationTicker!.start();
+    _rotationClock
+      ..reset()
+      ..start();
+    _rotationTimer = Timer.periodic(
+      _rotationTickInterval,
+      (_) => _onRotationTick(_rotationClock.elapsed),
+    );
   }
 
   void _stopRotationTicker() {
-    _rotationTicker?.stop();
+    _rotationTimer?.cancel();
+    _rotationTimer = null;
+    _rotationClock.stop();
     _lastRotationTick = null;
   }
 
   void _onRotationTick(Duration elapsed) {
     final last = _lastRotationTick;
-    final delta = tickerFrameDelta(last, elapsed);
+    // 定时器本身就按间隔触发，再拿 33ms 门槛过滤只会把一半 tick 丢掉，
+    // 圆盘变成 31/62ms 交替推进。直接按真实间隔走，转完一圈用时不漂。
+    var delta = last == null ? _rotationTickInterval : elapsed - last;
     _lastRotationTick = elapsed;
     if (delta <= Duration.zero) return;
+    if (delta > _rotationMaxStep) delta = _rotationTickInterval;
     final step =
         delta.inMicroseconds / _playbackCoverRotationPeriod.inMicroseconds;
     _rotationController.value = (_rotationController.value + step) % 1.0;
@@ -3340,30 +3521,31 @@ class _PlaybackCoverMotionState extends State<_PlaybackCoverMotion>
       _syncRotation(immediate: !widget.rotate);
     }
     if (oldWidget.identity != widget.identity) {
-      _stopRotationTicker();
-      _rotationController.stop(canceled: false);
-      _rotationController.value = _PlaybackCoverRotationMemory.initialTurns(
+      // 保留当前角度，新曲目从同一角度继续转，不跳回 0
+      _PlaybackCoverRotationMemory.adopt(
         path: widget.identity,
-        position: playback.position,
+        turns: _rotationController.value,
       );
       _rotationMemoryGeneration = _PlaybackCoverRotationMemory.generation;
+      // 还在播就沿用同一个 ticker：停掉再起会空一帧，切歌看着就是顿一下
+      if (!_rotationCanContinue) {
+        _stopRotationTicker();
+        _rotationController.stop(canceled: false);
+      }
       _syncRotation(immediate: true);
     }
   }
 
   @override
   void dispose() {
-    final nowPlaying = playback.nowPlaying;
-    if (widget.identity != null && nowPlaying?.path == widget.identity) {
-      _PlaybackCoverRotationMemory.remember(
-        path: widget.identity!,
-        position: playback.position,
-        turns: _rotationController.value,
-        generation: _rotationMemoryGeneration,
-      );
-    }
     playback.playerStateNotifier.removeListener(_onPlayerStateChanged);
-    _rotationTicker?.dispose();
+    WindowRenderGate.instance.framesEnabled.removeListener(
+      _onWindowGateChanged,
+    );
+    WindowRenderGate.instance.backgroundIdle.removeListener(
+      _onWindowGateChanged,
+    );
+    _stopRotationTicker();
     _rotationController.dispose();
     super.dispose();
   }
@@ -3373,10 +3555,14 @@ class _PlaybackCoverMotionState extends State<_PlaybackCoverMotion>
     final active =
         _playerState == PlayerState.playing ||
         _playerState == PlayerState.stalled;
+    // 暂停时缩小封面（圆形/方形都适用），设置里可关闭。
+    final scaleOnPause = AppSettings.instance.pauseCoverScale;
     return SpringProgress(
-      target: active ? 1.0 : _pausedCoverScale,
+      target: !scaleOnPause || active ? 1.0 : _pausedCoverScale,
       spring: MotionSpring.layout,
-      child: widget.child,
+      // 封面自身（阴影、裁剪、图片）单独成层：旋转/缩放只做合成变换，
+      // 不必每帧把整块封面重新栅格化。
+      child: RepaintBoundary(child: widget.child),
       builder: (context, scale, child) => AnimatedBuilder(
         animation: _rotationController,
         child: child,
@@ -3404,32 +3590,28 @@ class _PlaybackCoverFrame extends StatelessWidget {
   Widget build(BuildContext context) {
     final circle = AppSettings.instance.circlePlaybackCover;
     final borderRadius = BorderRadius.circular(12.0);
-    // 封面旋转 / 暂停回弹只改这一层的变换，阴影、圆角和图片采样结果留在
-    // 自己的绘制缓存里，不必每帧重绘。
-    return RepaintBoundary(
-      child: Container(
-        decoration: BoxDecoration(
-          shape: circle ? BoxShape.circle : BoxShape.rectangle,
-          borderRadius: circle ? null : borderRadius,
-          border: circle
-              ? Border.all(
-                  color: scheme.onSurface.withValues(alpha: 0.09),
-                  width: 1.0,
-                )
-              : null,
-          boxShadow: [
-            BoxShadow(
-              color: scheme.shadow.withValues(alpha: 0.2),
-              spreadRadius: 0,
-              blurRadius: 16,
-              offset: const Offset(0, 8),
-            ),
-          ],
-        ),
-        child: circle
-            ? ClipOval(child: child)
-            : ClipRRect(borderRadius: borderRadius, child: child),
+    return Container(
+      decoration: BoxDecoration(
+        shape: circle ? BoxShape.circle : BoxShape.rectangle,
+        borderRadius: circle ? null : borderRadius,
+        border: circle
+            ? Border.all(
+                color: scheme.onSurface.withValues(alpha: 0.09),
+                width: 1.0,
+              )
+            : null,
+        boxShadow: [
+          BoxShadow(
+            color: scheme.shadow.withValues(alpha: 0.2),
+            spreadRadius: 0,
+            blurRadius: 16,
+            offset: const Offset(0, 8),
+          ),
+        ],
       ),
+      child: circle
+          ? ClipOval(child: child)
+          : ClipRRect(borderRadius: borderRadius, child: child),
     );
   }
 }
@@ -3447,6 +3629,51 @@ ImageProvider<Object> _resizedCoverProvider(
     width: pixelWidth,
     height: pixelWidth,
     allowUpscaling: false,
+  );
+}
+
+/// 封面 Hero 飞行体：圆形封面开着时飞行全程画正圆。
+/// 默认飞行体固定用目标端 child——退出播放页时是 mini 条的 48px 方圆角图
+/// 被放大，飞行中途看着是方的，落地才变圆，出现「圆形变方形一下」。
+/// 这里 pop 用播放页端的高清封面，push 用播放页端 child，内容不换图；
+/// 裁剪半径按飞行中的实时尺寸算，两端形状与落点 Hero 完全一致。
+Widget _coverHeroFlight(
+  BuildContext flightContext,
+  Animation<double> animation,
+  HeroFlightDirection direction,
+  BuildContext fromHeroContext,
+  BuildContext toHeroContext,
+) {
+  final fromHero = fromHeroContext.widget as Hero;
+  final toHero = toHeroContext.widget as Hero;
+  // push 时路由动画 0→1 就是飞行进度；pop 时路由动画 1→0，取反向。
+  final progress = direction == HeroFlightDirection.push
+      ? animation
+      : ReverseAnimation(animation);
+  // 内容始终用播放页端的高清封面：pop 用 fromHero（mini 是 48px 小图，
+  // 放大会糊），push 用 toHero（默认行为也是它）。
+  final child = direction == HeroFlightDirection.push
+      ? toHero.child
+      : fromHero.child;
+  return AnimatedBuilder(
+    animation: progress,
+    builder: (context, _) => LayoutBuilder(
+      builder: (context, constraints) {
+        final t = progress.value;
+        final size = constraints.biggest;
+        final circle = AppSettings.instance.circlePlaybackCover;
+        // push 从 mini(8) 长到播放页(12)，pop 反向；圆形模式全程正圆。
+        final radius = circle
+            ? size.shortestSide / 2
+            : direction == HeroFlightDirection.push
+            ? lerpDouble(AppRadius.sm, 12.0, t)!
+            : lerpDouble(12.0, AppRadius.sm, t)!;
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(radius),
+          child: child,
+        );
+      },
+    ),
   );
 }
 
@@ -3468,6 +3695,7 @@ class __NowPlayingInfoState extends State<_NowPlayingInfo> {
   final playbackService = PlayService.instance.playbackService;
   ImageProvider<Object>? _hiResCover;
   String? _hiResCoverPath;
+  double _loggedCoverSize = -1;
   Timer? _hiResDebounceTimer;
   Animation<double>? _routeAnimation;
   int _coverRequestToken = 0;
@@ -3476,6 +3704,10 @@ class __NowPlayingInfoState extends State<_NowPlayingInfo> {
   MemoryImage? _cachedImmediateCoverImage;
   double? _coverSizeForPrefetch;
   String? _prefetchedCoverPath;
+  String? _cachedImmediateCoverAlbum;
+
+  /// 上一次触发过封面过渡的曲目；切歌时过渡还没走完，不能解码高清封面。
+  String? _coverSwitchPath;
 
   bool get _routeReady {
     final animation = ModalRoute.of(context)?.animation;
@@ -3517,6 +3749,8 @@ class __NowPlayingInfoState extends State<_NowPlayingInfo> {
     }
     final path = nextAudio.path;
     final cachedLargeCover = nextAudio.cachedLargeCover;
+    final switching = _coverSwitchPath != path;
+    _coverSwitchPath = path;
     _applyImmediateCover(nextAudio, path, cachedLargeCover);
     if (_immediateCover == null) {
       _loadSmallCover(nextAudio, token, path);
@@ -3532,7 +3766,7 @@ class __NowPlayingInfoState extends State<_NowPlayingInfo> {
       _prefetchNextCover(nextAudio);
       return;
     }
-    _scheduleHiResCover(nextAudio, token, path);
+    _scheduleHiResCover(nextAudio, token, path, switching: switching);
   }
 
   void _clearInfoCovers() {
@@ -3544,6 +3778,7 @@ class __NowPlayingInfoState extends State<_NowPlayingInfo> {
       _immediateCover = null;
       _immediateCoverPath = null;
       _cachedImmediateCoverImage = null;
+      _cachedImmediateCoverAlbum = null;
     });
   }
 
@@ -3552,15 +3787,27 @@ class __NowPlayingInfoState extends State<_NowPlayingInfo> {
     String path,
     ImageProvider? cachedLargeCover,
   ) {
+    final bytes = nextAudio.smallCoverBytes;
     setState(() {
-      _immediateCover = nextAudio.smallCoverBytes;
+      _immediateCover = bytes;
       _immediateCoverPath = path;
       _hiResCover = cachedLargeCover;
       _hiResCoverPath = cachedLargeCover == null ? null : path;
-      _cachedImmediateCoverImage = _immediateCover != null
-          ? MemoryImage(_immediateCover!)
-          : null;
+      // 只有同专辑才沿用上一张；跨专辑宁可占位，也不让上一张顶着新歌。
+      if (bytes != null) {
+        _cachedImmediateCoverImage = MemoryImage(bytes);
+        _cachedImmediateCoverAlbum = nextAudio.album;
+      } else if (!_isSameAlbum(_cachedImmediateCoverAlbum, nextAudio.album)) {
+        _cachedImmediateCoverImage = null;
+        _cachedImmediateCoverAlbum = null;
+      }
     });
+  }
+
+  bool _isSameAlbum(String? left, String? right) {
+    final a = left?.trim().toLowerCase() ?? '';
+    final b = right?.trim().toLowerCase() ?? '';
+    return a.isNotEmpty && a == b;
   }
 
   void _loadSmallCover(Audio nextAudio, int token, String path) {
@@ -3570,36 +3817,57 @@ class __NowPlayingInfoState extends State<_NowPlayingInfo> {
       setState(() {
         _immediateCover = bytes;
         _cachedImmediateCoverImage = bytes != null ? MemoryImage(bytes) : null;
+        _cachedImmediateCoverAlbum = bytes != null ? nextAudio.album : null;
       });
     });
   }
 
-  void _scheduleHiResCover(Audio nextAudio, int token, String path) {
-    _hiResDebounceTimer = Timer(MotionDuration.xFast, () {
-      if (!mounted || token != _coverRequestToken) return;
-      nextAudio.largeCover.then((image) async {
+  void _scheduleHiResCover(
+    Audio nextAudio,
+    int token,
+    String path, {
+    required bool switching,
+  }) {
+    _hiResDebounceTimer = Timer(
+      switching ? _coverSwitchDuration : MotionDuration.xFast,
+      () {
         if (!mounted || token != _coverRequestToken) return;
-        if (playbackService.nowPlaying?.path != path) return;
-        if (image != null) {
-          try {
-            await precacheImage(_prefetchProvider(image), context);
-          } catch (error) {
-            // 预缓存失败记录为 debug 日志，封面由 Image 的 errorBuilder 兜底。
-            log.app.debug(
-              'now_playing_cover_precache_failed',
-              '当前播放封面预加载失败',
-              fields: {'error': error.runtimeType.toString()},
-            );
+        nextAudio.largeCover.then((image) async {
+          if (!mounted || token != _coverRequestToken) return;
+          if (playbackService.nowPlaying?.path != path) return;
+          final dpr = MediaQuery.devicePixelRatioOf(context);
+          final watch = Stopwatch()..start();
+          if (image != null) {
+            try {
+              await precacheImage(_prefetchProvider(image), context);
+            } catch (error) {
+              // 预缓存失败记录为 debug 日志，封面由 Image 的 errorBuilder 兜底。
+              log.app.debug(
+                'now_playing_cover_precache_failed',
+                '当前播放封面预加载失败',
+                fields: {'error': error.runtimeType.toString()},
+              );
+            }
           }
-        }
-        if (!mounted || token != _coverRequestToken) return;
-        setState(() {
-          _hiResCover = image;
-          _hiResCoverPath = image == null ? null : path;
+          watch.stop();
+          if (image != null) {
+            PerfProbe.event('cover.precache', {
+              'pathId': path.hashCode.toUnsigned(32).toRadixString(16),
+              'switching': switching,
+              'dpr': dpr,
+              'provider': image.runtimeType.toString(),
+              'ms': watch.elapsedMicroseconds / 1000,
+            });
+          }
+          if (!mounted || token != _coverRequestToken) return;
+          setState(() {
+            _hiResCover = image;
+            _hiResCoverPath = image == null ? null : path;
+          });
+          _prefetchNextCover(nextAudio);
         });
-        _prefetchNextCover(nextAudio);
-      });
-    });
+      },
+    );
   }
 
   /// 预取当前显示尺寸的解码缓存，命中后再交给 [ResizeImage] 直接复用。
@@ -3668,6 +3936,9 @@ class __NowPlayingInfoState extends State<_NowPlayingInfo> {
       _cachedImmediateCoverImage = _immediateCover != null
           ? MemoryImage(_immediateCover!)
           : null;
+      _cachedImmediateCoverAlbum = _cachedImmediateCoverImage == null
+          ? null
+          : audio.album;
     }
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -3704,40 +3975,46 @@ class __NowPlayingInfoState extends State<_NowPlayingInfo> {
     final coverSize = _coverSizeFor(constraints);
     _coverSizeForPrefetch = coverSize;
     final textWidth = _textWidthFor(constraints, coverSize);
-    return AnimatedSwitcher(
-      duration: const Duration(milliseconds: 500),
-      switchInCurve: Curves.easeOutQuart,
-      switchOutCurve: Curves.easeInQuart,
-      transitionBuilder: _coverTransition,
-      child: Container(
-        key: ValueKey(nowPlayingPath ?? 'now_playing_none'),
-        alignment: Alignment.center,
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            _coverBox(scheme, nowPlayingPath, coverSize, heroEnabled),
-            const SizedBox(height: 24.0),
-            const ConcertActLabel(),
-            _infoText(
-              nowPlaying == null ? 'Pure Music' : nowPlaying.title,
-              scheme.onSurface,
-              24,
-              FontWeight.bold,
-              textWidth,
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        // 封面不进切歌的淡入滑动层：那一层会整块重建，旋转体跟着从头起步，看起来就是卡一下
+        _coverBox(scheme, nowPlayingPath, coverSize, heroEnabled),
+        const SizedBox(height: 24.0),
+        AnimatedSwitcher(
+          duration: _coverSwitchDuration,
+          switchInCurve: Curves.easeOutQuart,
+          switchOutCurve: Curves.easeInQuart,
+          transitionBuilder: _coverTransition,
+          child: Container(
+            key: ValueKey(nowPlayingPath ?? 'now_playing_none'),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                const ConcertActLabel(),
+                _infoText(
+                  nowPlaying == null ? 'Pure Music' : nowPlaying.title,
+                  scheme.onSurface,
+                  24,
+                  FontWeight.bold,
+                  textWidth,
+                ),
+                const SizedBox(height: 8),
+                _infoText(
+                  nowPlaying == null ? 'Enjoy Music' : nowPlaying.artist,
+                  scheme.onSurface.withValues(alpha: 0.7),
+                  16,
+                  FontWeight.normal,
+                  textWidth,
+                ),
+              ],
             ),
-            const SizedBox(height: 8),
-            _infoText(
-              nowPlaying == null ? 'Enjoy Music' : nowPlaying.artist,
-              scheme.onSurface.withValues(alpha: 0.7),
-              16,
-              FontWeight.normal,
-              textWidth,
-            ),
-          ],
+          ),
         ),
-      ),
+      ],
     );
   }
 
@@ -3754,28 +4031,39 @@ class __NowPlayingInfoState extends State<_NowPlayingInfo> {
     double coverSize,
     bool heroEnabled,
   ) {
+    if (coverSize != _loggedCoverSize) {
+      _loggedCoverSize = coverSize;
+      PerfProbe.event('cover.box', {
+        'size': coverSize,
+        'dpr': MediaQuery.devicePixelRatioOf(context),
+      });
+    }
     final framed = _coverImage(scheme, nowPlayingPath, coverSize, framed: true);
     final motion = _PlaybackCoverMotion(
       rotate: AppSettings.instance.circlePlaybackCover,
       identity: nowPlayingPath,
-      // 封面内容单独成层，旋转/缩放时只做合成，不重画图片和阴影
-      child: RepaintBoundary(child: framed),
+      // 不再单独成层：同帧脏层越多，引擎每帧的临时分配越多
+      child: framed,
     );
     return SizedBox(
       width: coverSize,
       height: coverSize,
-      child: heroEnabled && nowPlayingPath != null
-          ? Hero(
-              tag: nowPlayingPath,
-              curve: AppSettings.instance.enableNowPlayingOpenMotion
-                  ? nowPlayingOpenCurve
-                  : Curves.fastOutSlowIn,
-              reverseCurve: AppSettings.instance.enableNowPlayingOpenMotion
-                  ? nowPlayingCloseCurve
-                  : Curves.fastOutSlowIn.flipped,
-              child: motion,
-            )
-          : motion,
+      // Hero 常驻、用 HeroMode 开关飞行：切歌后 220ms 标志位会翻，
+      // 若那时才插入 Hero，旋转组件会被整棵重建，封面会顿一拍。
+      child: HeroMode(
+        enabled: heroEnabled && nowPlayingPath != null,
+        child: Hero(
+          tag: nowPlayingPath ?? 'now_playing_none',
+          curve: AppSettings.instance.enableNowPlayingOpenMotion
+              ? nowPlayingOpenCurve
+              : Curves.fastOutSlowIn,
+          reverseCurve: AppSettings.instance.enableNowPlayingOpenMotion
+              ? nowPlayingCloseCurve
+              : Curves.fastOutSlowIn.flipped,
+          flightShuttleBuilder: _coverHeroFlight,
+          child: motion,
+        ),
+      ),
     );
   }
 
@@ -3835,28 +4123,76 @@ class __NowPlayingInfoState extends State<_NowPlayingInfo> {
             _immediateCoverPath == nowPlayingPath
         ? _cachedImmediateCoverImage
         : null;
-    final provider = currentCover ?? fallbackCover;
-    final image = provider == null
-        ? ColoredBox(
-            color: scheme.surfaceContainerHighest.withValues(alpha: 0.28),
-            child: Center(child: placeholder),
-          )
-        : Image(
-            image: _resizedCoverProvider(
-              provider,
-              coverSize,
-              MediaQuery.devicePixelRatioOf(context),
-            ),
-            fit: BoxFit.cover,
-            gaplessPlayback: true,
-            filterQuality: _routeReady
-                ? FilterQuality.high
-                : FilterQuality.medium,
-            errorBuilder: (_, _, _) =>
-                FittedBox(fit: BoxFit.contain, child: placeholder),
-          );
+    final Widget image;
+    if (currentCover != null) {
+      image = _coverBitmap(
+        key: ValueKey('cover_hi_${nowPlayingPath ?? ''}'),
+        provider: _resizedCoverProvider(
+          currentCover,
+          coverSize,
+          MediaQuery.devicePixelRatioOf(context),
+        ),
+        placeholder: placeholder,
+        quality: _routeReady ? FilterQuality.high : FilterQuality.medium,
+      );
+    } else if (fallbackCover != null) {
+      // 48px 缩略图只是过渡：先顶着，高清图到了淡入盖住它。
+      image = _coverBitmap(
+        key: ValueKey('cover_lo_${nowPlayingPath ?? ''}'),
+        provider: _resizedCoverProvider(
+          fallbackCover,
+          coverSize,
+          MediaQuery.devicePixelRatioOf(context),
+        ),
+        placeholder: placeholder,
+        quality: FilterQuality.medium,
+      );
+    } else {
+      image = ColoredBox(
+        key: ValueKey('cover_empty_${nowPlayingPath ?? ''}'),
+        color: scheme.surfaceContainerHighest.withValues(alpha: 0.28),
+        child: Center(child: placeholder),
+      );
+    }
     if (!framed) return image;
-    return _PlaybackCoverFrame(scheme: scheme, child: image);
+    // 旧的图留在下面保持不透明，只让新的图淡入：低清换高清是「慢慢变清楚」，
+    // 不是「啪」一下换图；切歌时也不会中途整体发灰。
+    return _PlaybackCoverFrame(
+      scheme: scheme,
+      child: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 240),
+        switchInCurve: Curves.easeOut,
+        switchOutCurve: Curves.easeIn,
+        // 默认的 Stack 给子项松约束，低清缩略图会按 48×48 的原始尺寸画在中间
+        // （看着就是「一张小图」），高清图再来才撑满。这里强制每层都撑满。
+        layoutBuilder: (currentChild, previousChildren) => Stack(
+          fit: StackFit.expand,
+          children: [...previousChildren, ?currentChild],
+        ),
+        transitionBuilder: (child, animation) =>
+            animation.status == AnimationStatus.reverse
+            ? child
+            : FadeTransition(opacity: animation, child: child),
+        child: image,
+      ),
+    );
+  }
+
+  Widget _coverBitmap({
+    required Key key,
+    required ImageProvider<Object> provider,
+    required Widget placeholder,
+    required FilterQuality quality,
+  }) {
+    return Image(
+      key: key,
+      image: provider,
+      fit: BoxFit.cover,
+      gaplessPlayback: true,
+      filterQuality: quality,
+      errorBuilder: (_, _, _) =>
+          FittedBox(fit: BoxFit.contain, child: placeholder),
+    );
   }
 
   Widget _infoText(

@@ -973,6 +973,41 @@ class _CirclePlaybackCoverSwitchState
   }
 }
 
+class _PauseCoverScaleSwitch extends StatefulWidget {
+  const _PauseCoverScaleSwitch();
+
+  @override
+  State<_PauseCoverScaleSwitch> createState() =>
+      _PauseCoverScaleSwitchState();
+}
+
+class _PauseCoverScaleSwitchState extends State<_PauseCoverScaleSwitch> {
+  final settings = AppSettings.instance;
+
+  Future<void> _setEnabled(bool value) async {
+    setState(() => settings.pauseCoverScale = value);
+    AppSettings.rebuildNotifier.rebuild();
+    final saved = await settings.saveSettings();
+    if (!saved && mounted) {
+      setState(() => settings.pauseCoverScale = !value);
+      AppSettings.rebuildNotifier.rebuild();
+      showTextOnSnackBar('暂停缩放设置保存失败', variant: ToastVariant.error);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SettingsTile(
+      description: '暂停时缩放封面',
+      subtitle: settings.pauseCoverScale ? '播放时恢复大小，暂停时缩小封面' : '暂停时封面保持原大小',
+      action: Switch(
+        value: settings.pauseCoverScale,
+        onChanged: _setEnabled,
+      ),
+    );
+  }
+}
+
 class _SpectrumBarMonetSwitch extends StatefulWidget {
   const _SpectrumBarMonetSwitch();
 
@@ -1338,6 +1373,35 @@ class _StaggerStyleSelectorState extends State<_StaggerStyleSelector> {
   }
 }
 
+class _DurationFeatherSwitch extends StatefulWidget {
+  const _DurationFeatherSwitch();
+
+  @override
+  State<_DurationFeatherSwitch> createState() => _DurationFeatherSwitchState();
+}
+
+class _DurationFeatherSwitchState extends State<_DurationFeatherSwitch> {
+  final nowPlayingPagePref = AppPreference.instance.nowPlayingPagePref;
+
+  Future<void> _setEnabled(bool value) async {
+    setState(() => nowPlayingPagePref.durationFeather = value);
+    LyricViewController.instance.triggerRebuild();
+    await AppPreference.instance.save();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SettingsTile(
+      description: '羽化随字时长',
+      subtitle: '慢字边缘更柔和，快字更锐利',
+      action: Switch(
+        value: nowPlayingPagePref.durationFeather,
+        onChanged: _setEnabled,
+      ),
+    );
+  }
+}
+
 class _ThemeColorSourceControl extends StatefulWidget {
   const _ThemeColorSourceControl();
 
@@ -1662,8 +1726,8 @@ class _ThemeColorPickerDialogState extends State<_ThemeColorPickerDialog> {
         textCapitalization: TextCapitalization.characters,
         inputFormatters: [
           UpperCaseTextFormatter(),
-          LengthLimitingTextInputFormatter(6),
           FilteringTextInputFormatter.allow(RegExp(r'[0-9A-Fa-f]')),
+          LengthLimitingTextInputFormatter(6),
         ],
         onSubmitted: _onHexSubmitted,
         onChanged: (text) {
@@ -1881,14 +1945,14 @@ class _LyricsTabContent extends StatelessWidget {
         _GroupEntry(
           icon: Symbols.download,
           title: '歌词来源',
-          subtitle: '外置、内嵌与在线来源',
+          subtitle: '本地与在线歌词的查找顺序',
           groupId: 'lyric-source',
         ),
         SizedBox(height: 8.0),
         _GroupEntry(
           icon: Symbols.translate,
           title: '歌词内容',
-          subtitle: '歌曲信息与文字转换',
+          subtitle: '歌曲信息、文字转换与换行',
           groupId: 'lyric-content',
         ),
         SizedBox(height: 8.0),
@@ -1923,7 +1987,7 @@ class _PlaybackTabContent extends StatelessWidget {
         _GroupEntry(
           icon: Symbols.play_circle,
           title: '播放行为',
-          subtitle: '进度记忆、ReplayGain、片头空白、MIDI 与切歌过渡',
+          subtitle: '进度记忆、ReplayGain、片头空白、MIDI、切歌过渡与输出设备',
           groupId: 'playback-behavior',
         ),
         SizedBox(height: 8.0),
@@ -2594,8 +2658,8 @@ class _DesktopColorPickerDialogState extends State<_DesktopColorPickerDialog> {
         textCapitalization: TextCapitalization.characters,
         inputFormatters: [
           UpperCaseTextFormatter(),
-          LengthLimitingTextInputFormatter(6),
           FilteringTextInputFormatter.allow(RegExp(r'[0-9A-Fa-f]')),
+          LengthLimitingTextInputFormatter(6),
         ],
         onSubmitted: _onHexSubmitted,
         onChanged: (text) {
@@ -2725,6 +2789,34 @@ class _WindowCloseBehaviorControl extends StatefulWidget {
   @override
   State<_WindowCloseBehaviorControl> createState() =>
       _WindowCloseBehaviorControlState();
+}
+
+class _AggressiveMemoryTrimControl extends StatefulWidget {
+  const _AggressiveMemoryTrimControl();
+
+  @override
+  State<_AggressiveMemoryTrimControl> createState() =>
+      _AggressiveMemoryTrimControlState();
+}
+
+class _AggressiveMemoryTrimControlState
+    extends State<_AggressiveMemoryTrimControl> {
+  final settings = AppSettings.instance;
+
+  @override
+  Widget build(BuildContext context) {
+    return SettingsTile(
+      description: '省内存模式',
+      subtitle: '最小化、托盘或被挡住 1 分钟后清理并换出工作集，切歌后也会换出；回到前台会重新读盘，恢复稍慢',
+      action: Switch(
+        value: settings.aggressiveMemoryTrim,
+        onChanged: (v) {
+          setState(() => settings.aggressiveMemoryTrim = v);
+          settings.saveSettings();
+        },
+      ),
+    );
+  }
 }
 
 class _PreventSleepOnNowPlayingControl extends StatefulWidget {
@@ -3407,6 +3499,12 @@ class _CurrentFontPill extends StatelessWidget {
   }
 }
 
+const Map<OnlineLyricSourceMode, String> _lyricSourceModeLabels = {
+  OnlineLyricSourceMode.auto: '自动',
+  OnlineLyricSourceMode.manualOnly: '仅手动',
+  OnlineLyricSourceMode.off: '关闭',
+};
+
 class DefaultLyricSourceControl extends StatefulWidget {
   const DefaultLyricSourceControl({super.key});
 
@@ -3418,69 +3516,188 @@ class DefaultLyricSourceControl extends StatefulWidget {
 class _DefaultLyricSourceControlState extends State<DefaultLyricSourceControl> {
   final settings = AppSettings.instance;
 
-  Future<void> _setLocalLyricFirst(bool value) async {
-    if (value == settings.localLyricFirst) return;
-    setState(() => settings.localLyricFirst = value);
+  static const Map<LyricSourceType, String> _sourceLabels = {
+    LyricSourceType.qq: 'QQ',
+    LyricSourceType.kugou: '酷狗',
+    LyricSourceType.ne: '网易',
+    LyricSourceType.amll: 'AMLL',
+  };
+
+  static const Map<LyricMatchMode, String> _matchModeLabels = {
+    LyricMatchMode.localFirst: '本地优先',
+    LyricMatchMode.onlineFirst: '在线优先',
+    LyricMatchMode.localOnly: '只用本地',
+    LyricMatchMode.onlineOnly: '只用在线',
+  };
+
+  static String _matchModeSubtitle(LyricMatchMode mode) => switch (mode) {
+    LyricMatchMode.localFirst => '先找本地文件和内嵌词；没有再查在线源',
+    LyricMatchMode.onlineFirst => '先查在线源；在线失败再回退本地',
+    LyricMatchMode.localOnly => '只使用本地文件 / 内嵌歌词',
+    LyricMatchMode.onlineOnly => '不读本地歌词，只查在线源',
+  };
+
+  Future<void> _setMatchMode(LyricMatchMode mode) async {
+    if (mode == settings.lyricMatchMode) return;
+    setState(() => settings.lyricMatchMode = mode);
+    await settings.saveSettings();
+    PlayService.instance.lyricService.updateLyric();
+  }
+
+  Future<void> _reorderOnlineSources(int oldIndex, int newIndex) async {
+    final order = List<LyricSourceType>.of(settings.onlineLyricSourceOrder);
+    final source = order.removeAt(oldIndex);
+    order.insert(newIndex, source);
+    setState(() => settings.onlineLyricSourceOrder = order);
     await settings.saveSettings();
   }
 
-  Future<void> _setPreferredOnlineSource(LyricSourceType value) async {
-    if (value == settings.preferredOnlineSource) return;
-    setState(() => settings.preferredOnlineSource = value);
+  Future<void> _setSourceMode(
+    LyricSourceType source,
+    OnlineLyricSourceMode mode,
+  ) async {
+    if (settings.onlineLyricSourceModes[source] == mode) return;
+    setState(() => settings.onlineLyricSourceModes[source] = mode);
     await settings.saveSettings();
+    PlayService.instance.lyricService.updateLyric();
   }
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final mode = settings.lyricMatchMode;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         SettingsTile(
-          description: '首选歌词来源',
-          action: SegmentedButton<bool>(
+          description: '歌词匹配方式',
+          subtitle: _matchModeSubtitle(mode),
+          action: SegmentedButton<LyricMatchMode>(
             showSelectedIcon: false,
-            segments: const [
-              ButtonSegment<bool>(
-                value: true,
-                icon: Icon(Symbols.cloud_off),
-                label: Text('外置 / 内嵌'),
-              ),
-              ButtonSegment<bool>(
-                value: false,
-                icon: Icon(Symbols.cloud),
-                label: Text('在线'),
-              ),
+            segments: [
+              for (final value in LyricMatchMode.values)
+                ButtonSegment<LyricMatchMode>(
+                  value: value,
+                  label: Text(_matchModeLabels[value]!),
+                ),
             ],
-            selected: {settings.localLyricFirst},
-            onSelectionChanged: (newSelection) =>
-                _setLocalLyricFirst(newSelection.first),
+            selected: {mode},
+            onSelectionChanged: (selection) => _setMatchMode(selection.first),
           ),
         ),
-        if (!settings.localLyricFirst) ...[
-          const SizedBox(height: 12),
-          Padding(
-            padding: const EdgeInsets.only(left: 16),
-            child: _onlineSourceTile(),
+        const SizedBox(height: 16),
+        Padding(
+          padding: const EdgeInsets.only(left: 16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '在线来源',
+                style: TextStyle(
+                  color: scheme.onSurface,
+                  fontSize: AppType.sectionTitle,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '拖动调整顺序；「自动」参与自动匹配，「仅手动」只在手动搜索里出现，「关闭」完全不用',
+                style: TextStyle(
+                  color: scheme.onSurfaceVariant,
+                  fontSize: AppType.body,
+                ),
+              ),
+              const SizedBox(height: 8),
+              ReorderableListView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                buildDefaultDragHandles: false,
+                itemCount: settings.onlineLyricSourceOrder.length,
+                onReorderItem: _reorderOnlineSources,
+                proxyDecorator: (child, index, animation) => Material(
+                  elevation: 4,
+                  borderRadius: AppRadius.smCircular,
+                  child: child,
+                ),
+                itemBuilder: (context, index) {
+                  final source = settings.onlineLyricSourceOrder[index];
+                  return _LyricSourceRow(
+                    key: ValueKey(source.name),
+                    index: index,
+                    label: _sourceLabels[source] ?? source.name,
+                    mode:
+                        settings.onlineLyricSourceModes[source] ??
+                        OnlineLyricSourceMode.auto,
+                    onModeChanged: (value) => _setSourceMode(source, value),
+                  );
+                },
+              ),
+            ],
           ),
-        ],
+        ),
       ],
     );
   }
+}
 
-  Widget _onlineSourceTile() {
-    return SettingsTile(
-      description: '默认在线源',
-      action: SegmentedButton<LyricSourceType>(
+class _LyricSourceRow extends StatefulWidget {
+  const _LyricSourceRow({
+    super.key,
+    required this.index,
+    required this.label,
+    required this.mode,
+    required this.onModeChanged,
+  });
+
+  final int index;
+  final String label;
+  final OnlineLyricSourceMode mode;
+  final ValueChanged<OnlineLyricSourceMode> onModeChanged;
+
+  @override
+  State<_LyricSourceRow> createState() => _LyricSourceRowState();
+}
+
+class _LyricSourceRowState extends State<_LyricSourceRow> {
+  bool _handleHovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final enabled = widget.mode != OnlineLyricSourceMode.off;
+    final titleColor = enabled
+        ? scheme.onSurface
+        : scheme.onSurface.withValues(alpha: 0.45);
+    final handleColor = enabled
+        ? (_handleHovered ? scheme.onSurface : scheme.onSurfaceVariant)
+        : scheme.onSurfaceVariant.withValues(alpha: 0.3);
+
+    return ListTile(
+      contentPadding: const EdgeInsets.only(left: 4, right: 4),
+      leading: ReorderableDragStartListener(
+        index: widget.index,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.grab,
+          onEnter: (_) => setState(() => _handleHovered = true),
+          onExit: (_) => setState(() => _handleHovered = false),
+          child: Icon(Symbols.drag_indicator, color: handleColor),
+        ),
+      ),
+      title: Text(
+        widget.label,
+        style: TextStyle(color: titleColor, fontSize: AppType.body),
+      ),
+      trailing: SegmentedButton<OnlineLyricSourceMode>(
         showSelectedIcon: false,
-        segments: const [
-          ButtonSegment(value: LyricSourceType.qq, label: Text('QQ')),
-          ButtonSegment(value: LyricSourceType.kugou, label: Text('酷狗')),
-          ButtonSegment(value: LyricSourceType.ne, label: Text('网易')),
-          ButtonSegment(value: LyricSourceType.amll, label: Text('AMLL')),
+        segments: [
+          for (final value in OnlineLyricSourceMode.values)
+            ButtonSegment<OnlineLyricSourceMode>(
+              value: value,
+              label: Text(_lyricSourceModeLabels[value]!),
+            ),
         ],
-        selected: {settings.preferredOnlineSource},
-        onSelectionChanged: (newSelection) =>
-            _setPreferredOnlineSource(newSelection.first),
+        selected: {widget.mode},
+        onSelectionChanged: (selection) =>
+            widget.onModeChanged(selection.first),
       ),
     );
   }
@@ -3722,10 +3939,14 @@ const _settingsGroups = <String, _SettingsGroupDesc>{
     '播放页背景与配色',
     _AppearancePlayerGroup(),
   ),
-  'lyric-source': _SettingsGroupDesc('歌词来源', '外置、内嵌与在线来源', _LyricSourceGroup()),
+  'lyric-source': _SettingsGroupDesc(
+    '歌词来源',
+    '本地与在线歌词的查找顺序',
+    _LyricSourceGroup(),
+  ),
   'lyric-content': _SettingsGroupDesc(
     '歌词内容',
-    '歌曲信息与文字转换',
+    '歌曲信息、文字转换与换行',
     _LyricContentGroup(),
   ),
   'lyric-writing': _SettingsGroupDesc(
@@ -3771,7 +3992,7 @@ const _settingsGroups = <String, _SettingsGroupDesc>{
   'desktop-color': _SettingsGroupDesc('颜色', '主题色或自定义', _DesktopColorGroup()),
   'advanced-system': _SettingsGroupDesc(
     '系统行为',
-    '关闭窗口、防休眠与日志',
+    '关闭窗口、防休眠、内存与日志',
     _AdvancedSystemGroup(),
   ),
   'advanced-network': _SettingsGroupDesc(
@@ -3818,6 +4039,8 @@ void syncDesktopLyricConfig(BuildContext context) {
         ? settings.desktopLyricTranslationPosition
         : 1,
     showNowPlayingInfo: settings.desktopShowNowPlayingInfo,
+    autoHideSongInfo: settings.desktopAutoHideSongInfo,
+    showNextSongPreview: settings.desktopShowNextSongPreview,
     hideOnPause: settings.desktopHideOnPause,
     lyricTextAlign: showDoubleLine && settings.desktopLyricTextAlign == 3
         ? 3
@@ -4183,17 +4406,15 @@ class _NowPlayingBackgroundSettingsState
             ],
           ),
         ),
-        if (pref.backgroundMode == NowPlayingBackgroundMode.flowingCover) ...[
-          const SizedBox(height: 16.0),
-          SettingsTile(
-            description: '音频律动',
-            subtitle: pref.audioReactiveFlow ? '背景随音频起伏' : '背景按固定节奏流动',
-            action: Switch(
-              value: pref.audioReactiveFlow,
-              onChanged: _setAudioReactive,
-            ),
+        const SizedBox(height: 16.0),
+        SettingsTile(
+          description: '音频律动',
+          subtitle: pref.audioReactiveFlow ? '背景随音频起伏' : '背景按固定节奏流动',
+          action: Switch(
+            value: pref.audioReactiveFlow,
+            onChanged: _setAudioReactive,
           ),
-        ],
+        ),
       ],
     );
   }
@@ -4212,6 +4433,8 @@ class _AppearancePlayerGroup extends StatelessWidget {
         _NowPlayingBackgroundSettings(),
         SizedBox(height: 16.0),
         _CirclePlaybackCoverSwitch(),
+        SizedBox(height: 16.0),
+        _PauseCoverScaleSwitch(),
         SizedBox(height: 16.0),
         _WavyProgressBarSwitch(),
         SizedBox(height: 16.0),
@@ -4307,6 +4530,21 @@ class _LyricContentGroupState extends State<_LyricContentGroup> {
               settings.saveSettings();
               PlayService.instance.lyricService
                   .applyAutoRomanizationSetting();
+            },
+          ),
+        ),
+        const SizedBox(height: 24.0),
+        const SettingsSectionHeader('长句换行'),
+        const SizedBox(height: 4.0),
+        SettingsTile(
+          description: '平衡换行',
+          subtitle: settings.lyricBalancedWrap ? '长句按宽度均衡断行' : '保持原来的排版',
+          action: Switch(
+            value: settings.lyricBalancedWrap,
+            onChanged: (value) {
+              setState(() => settings.lyricBalancedWrap = value);
+              settings.saveSettings();
+              LyricViewController.instance.triggerRebuild();
             },
           ),
         ),
@@ -4532,6 +4770,8 @@ class _LyricEffectGroup extends StatelessWidget {
         SizedBox(height: 16.0),
         _StaggerStyleSelector(),
         SizedBox(height: 16.0),
+        _DurationFeatherSwitch(),
+        SizedBox(height: 16.0),
         _LiftStyleSelector(),
       ],
     );
@@ -4674,6 +4914,30 @@ class _DesktopBasicGroupState extends State<_DesktopBasicGroup>
             ),
           ),
         ),
+        if (settings.desktopShowNowPlayingInfo) ...[
+          const SizedBox(height: 16),
+          SettingsTile(
+            description: '歌曲信息自动隐藏',
+            subtitle: '换歌时显示 5 秒后淡出',
+            action: Switch(
+              value: settings.desktopAutoHideSongInfo,
+              onChanged: (v) => updateDesktopLyricConfig(
+                () => settings.desktopAutoHideSongInfo = v,
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          SettingsTile(
+            description: '下一首预告',
+            subtitle: '唱完前 5 秒显示下一首',
+            action: Switch(
+              value: settings.desktopShowNextSongPreview,
+              onChanged: (v) => updateDesktopLyricConfig(
+                () => settings.desktopShowNextSongPreview = v,
+              ),
+            ),
+          ),
+        ],
       ],
     );
   }
@@ -5321,6 +5585,8 @@ class _AdvancedSystemGroup extends StatelessWidget {
         _WindowAlwaysOnTopControl(),
         SizedBox(height: 16.0),
         _PreventSleepOnNowPlayingControl(),
+        SizedBox(height: 16.0),
+        _AggressiveMemoryTrimControl(),
         SizedBox(height: 16.0),
         AudioEchoLogRecordControl(),
         SizedBox(height: 24.0),

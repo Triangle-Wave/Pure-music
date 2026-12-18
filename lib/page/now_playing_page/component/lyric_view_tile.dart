@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 
 import 'package:pure_music/core/enums.dart';
@@ -11,7 +12,7 @@ import 'package:pure_music/play_service/play_service.dart';
 import 'package:pure_music/play_service/lyric_service.dart'
     show lyricWordPreSwitchMs;
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart';
+import 'package:pure_music/core/perf_probe.dart';
 
 const compactTransitionTileHeight = 24.0;
 const compactTransitionTileWidth = 72.0;
@@ -26,6 +27,9 @@ const _alphaBase = 0.05;
 const _activeAlphaBase = 0.22;
 const _staggerStep = 1 / 3;
 const _breathingStep = 1 / 180;
+// 间奏行切入、退场按 16ms 一步；倒计时数字和呼吸仍按 33ms。
+const lyricTransitionFrameInterval = Duration(milliseconds: 16);
+const lyricInterludeCountdownInterval = Duration(milliseconds: 33);
 const _staleInterludeTick = Duration(milliseconds: 200);
 // 进出场按固定时长换算成进度比例，动画节奏不随间奏长短变化。
 const _transitionEnterDurationMs = 500.0;
@@ -40,6 +44,29 @@ double _transitionFraction(double lengthMs, double windowMs) =>
 
 bool shouldIgnoreStaleInterludeTick(Duration delta) =>
     delta > _staleInterludeTick;
+
+/// 切入/退场窗口内要按 16ms 重绘；其余时间只有倒计时和呼吸按 33ms 推进。
+bool lyricTransitionNeedsFrameRepaint({
+  required double progress,
+  required double enterFraction,
+  required double exitFraction,
+  required double exitEnd,
+  required bool skipEnter,
+}) {
+  final clamped = progress.clamp(0.0, 1.0);
+  if (!skipEnter && clamped < enterFraction) return true;
+  return clamped >= exitEnd - exitFraction;
+}
+
+/// 倒计时数字和呼吸按 33ms 一步；进度帧再快也不提前推，避免抬到 60fps。
+@visibleForTesting
+bool lyricCountdownDue({
+  required Duration elapsed,
+  required Duration? lastCountdown,
+}) {
+  if (lastCountdown == null) return true;
+  return elapsed - lastCountdown >= lyricInterludeCountdownInterval;
+}
 
 double lyricTransitionEnterOpacity(double progress, double enterFraction) {
   return Curves.easeOutCubic.transform(
@@ -339,6 +366,7 @@ class _LyricTransitionTileState extends State<LyricTransitionTile>
 
   @override
   Widget build(BuildContext context) {
+    PerfProbe.countBuild('LyricTransitionTile');
     final scheme = Theme.of(context).colorScheme;
 
     final align = widget.alignment ?? LyricTextAlign.left;
@@ -575,13 +603,17 @@ class _TransitionControllerManager {
 
   _TransitionControllerManager._();
 
-  Ticker? _progressTicker;
+  Timer? _progressTimer;
   final Stopwatch _positionClock = Stopwatch();
+  final Stopwatch _tickClock = Stopwatch();
   final Set<LyricTransitionTileController> _controllers = {};
+  // 每帧遍历用的快照缓冲，复用避免逐帧分配。
+  final List<LyricTransitionTileController> _tickSnapshot = [];
   double _syncedPosition = 0.0;
   int _lastNativeSyncMs = 0;
   static const int _nativeSyncMs = 1000;
   Duration _lastTickElapsed = Duration.zero;
+  Duration? _lastCountdownElapsed;
   late final VoidCallback _playerStateListener = _syncPlaybackState;
   late final VoidCallback _positionSyncListener = _syncPosition;
 
@@ -604,6 +636,9 @@ class _TransitionControllerManager {
       );
       LyricManualOffset.instance.addListener(_onManualOffset);
       WindowRenderGate.instance.framesEnabled.addListener(_onWindowFramesChanged);
+      WindowRenderGate.instance.backgroundIdle.addListener(
+        _onBackgroundIdleChanged,
+      );
     }
     _controllers.add(controller);
     controller._isPlaying = _isPlaying;
@@ -626,6 +661,9 @@ class _TransitionControllerManager {
       WindowRenderGate.instance.framesEnabled.removeListener(
         _onWindowFramesChanged,
       );
+      WindowRenderGate.instance.backgroundIdle.removeListener(
+        _onBackgroundIdleChanged,
+      );
     } else {
       _syncProgressTicker();
     }
@@ -640,6 +678,8 @@ class _TransitionControllerManager {
 
   void _syncPosition() {
     if (_controllers.isEmpty) return;
+    // 窗口看不见时播放位置同步不改画面，跳掉以免每秒排一次帧。
+    if (!WindowRenderGate.instance.framesEnabled.value) return;
     _syncNativePosition();
     _updateControllers(_syncedPosition);
     _syncProgressTicker();
@@ -664,26 +704,51 @@ class _TransitionControllerManager {
   }
 
   void _onWindowFramesChanged() {
+    // 回到可见时先按真实位置对齐一次，隐藏期间跳过的同步补回来。
+    if (WindowRenderGate.instance.framesEnabled.value &&
+        _controllers.isNotEmpty) {
+      _syncPosition();
+    }
     _syncProgressTicker();
   }
 
+  void _onBackgroundIdleChanged() {
+    if (_controllers.isEmpty) return;
+    if (WindowRenderGate.instance.backgroundIdle.value) {
+      _stopProgressTicker();
+      return;
+    }
+    // 离开闲时按真实播放位置补一次对齐，再恢复逐帧推进。
+    _syncPosition();
+  }
+
   void _syncProgressTicker() {
-    // 这个 Ticker 不吃 TickerMode，窗口隐藏时要自己停，否则托盘里还在按刷新率画。
+    // 这个 Ticker 不吃 TickerMode，窗口隐藏或整窗被盖住时要自己停，
+    // 否则托盘里、被挡住时还在按刷新率画。
     if (!WindowRenderGate.instance.framesEnabled.value ||
+        WindowRenderGate.instance.backgroundIdle.value ||
         _controllers.isEmpty ||
         !_isPlaying) {
       _stopProgressTicker();
       return;
     }
-    _progressTicker ??= Ticker(_tickProgress);
-    if (_progressTicker!.isActive) return;
+    if (_progressTimer != null) return;
     _lastTickElapsed = Duration.zero;
-    _progressTicker!.start();
+    _lastCountdownElapsed = null;
+    _tickClock
+      ..reset()
+      ..start();
+    _progressTimer = Timer.periodic(lyricTransitionFrameInterval, (_) {
+      _tickProgress(_tickClock.elapsed);
+    });
   }
 
   void _stopProgressTicker() {
-    _progressTicker?.stop();
+    _progressTimer?.cancel();
+    _progressTimer = null;
+    _tickClock.stop();
     _lastTickElapsed = Duration.zero;
+    _lastCountdownElapsed = null;
     _positionClock.stop();
   }
 
@@ -696,9 +761,25 @@ class _TransitionControllerManager {
         ? Duration.zero
         : elapsed - _lastTickElapsed;
     _lastTickElapsed = elapsed;
+    // 倒计时数字和呼吸仍按 30fps 推进，切入退场那 16ms 只推进度。
+    final lastCountdown = _lastCountdownElapsed;
+    final countdownDue = lyricCountdownDue(
+      elapsed: elapsed,
+      lastCountdown: lastCountdown,
+    );
+    var breathingStepScale = 0.0;
+    if (countdownDue) {
+      final breathingDelta = lastCountdown == null
+          ? Duration.zero
+          : elapsed - lastCountdown;
+      _lastCountdownElapsed = elapsed;
+      breathingStepScale =
+          breathingDelta.inMicroseconds /
+          (Duration.microsecondsPerSecond / 60.0);
+    }
     if (shouldIgnoreStaleInterludeTick(tickDelta)) {
       _syncNativePosition();
-      _updateControllers(_estimatedPosition);
+      _updateControllers(_estimatedPosition, countdownDue: countdownDue);
       return;
     }
     final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -707,23 +788,27 @@ class _TransitionControllerManager {
     }
     _updateControllers(
       _estimatedPosition,
-      breathingStepScale:
-          tickDelta.inMicroseconds / (Duration.microsecondsPerSecond / 60.0),
+      countdownDue: countdownDue,
+      breathingStepScale: breathingStepScale,
     );
   }
 
   void _updateControllers(
     double position, {
     bool? isPlaying,
+    bool countdownDue = true,
     double breathingStepScale = 0.0,
   }) {
-    final controllers = List<LyricTransitionTileController>.from(_controllers);
+    // 复用快照：遍历期间的增删不影响本轮，且不再每帧分配列表。
+    final controllers = _tickSnapshot
+      ..clear()
+      ..addAll(_controllers);
     for (final c in controllers) {
       if (c._disposed) {
         _controllers.remove(c);
         continue;
       }
-      c._updateProgress(position);
+      c._updateProgress(position, countdownDue: countdownDue);
       if (c._disposed) {
         _controllers.remove(c);
         continue;
@@ -742,6 +827,12 @@ class _TransitionControllerManager {
         _positionSyncListener,
       );
       LyricManualOffset.instance.removeListener(_onManualOffset);
+      WindowRenderGate.instance.framesEnabled.removeListener(
+        _onWindowFramesChanged,
+      );
+      WindowRenderGate.instance.backgroundIdle.removeListener(
+        _onBackgroundIdleChanged,
+      );
     }
   }
 }
@@ -844,7 +935,7 @@ class LyricTransitionTileController extends ChangeNotifier {
     }
   }
 
-  void _updateProgress(double position) {
+  void _updateProgress(double position, {bool countdownDue = true}) {
     if (_disposed) return;
 
     late int startInMs;
@@ -884,7 +975,17 @@ class LyricTransitionTileController extends ChangeNotifier {
       }
       if (jumped) onLayoutHeightJumped?.call(previous, nextHeight);
     }
-    notifyListeners();
+    // 切入/退场窗口内按 16ms 重绘；其余时间倒计时和呼吸保持 33ms。
+    if (countdownDue ||
+        lyricTransitionNeedsFrameRepaint(
+          progress: progress,
+          enterFraction: enterFraction,
+          exitFraction: exitFraction,
+          exitEnd: exitEndFraction,
+          skipEnter: skipEnter,
+        )) {
+      notifyListeners();
+    }
 
     if (progress >= 1 && !_holdHeight && heightFactor.value <= 0.001) {
       _unregister();

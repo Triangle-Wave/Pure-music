@@ -10,6 +10,7 @@ import 'package:pure_music/services/concert_session.dart';
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:material_symbols_icons/symbols.dart';
+import 'package:window_manager/window_manager.dart';
 
 /// 标题行可容纳「文本 + 徽章」的宽度下限；低于该值徽章组等比缩小。
 const double _badgeCompactThreshold = 120.0;
@@ -123,30 +124,37 @@ class _CurrentPlaylistViewState extends State<CurrentPlaylistView> {
       padding: const EdgeInsets.fromLTRB(8.0, 8.0, 4.0, 8.0),
       child: Row(
         children: [
-          Text(
-            session.isActive ? '此次的演出单' : '播放列表',
-            style: TextStyle(
-              color: scheme.onSecondaryContainer,
-              fontSize: AppType.hero,
-              fontWeight: AppType.weightBold,
-            ),
-          ),
-          if (session.isActive && act != null) ...[
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                '$act · ${playbackService.playlistIndex + 1}/${session.length}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: scheme.primary,
-                  fontSize: AppType.caption,
-                  fontWeight: AppType.weightSemibold,
-                ),
+          Expanded(
+            child: DragToMoveArea(
+              child: Row(
+                children: [
+                  Text(
+                    session.isActive ? '此次的演出单' : '播放列表',
+                    style: TextStyle(
+                      color: scheme.onSecondaryContainer,
+                      fontSize: AppType.hero,
+                      fontWeight: AppType.weightBold,
+                    ),
+                  ),
+                  if (session.isActive && act != null) ...[
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '$act · ${playbackService.playlistIndex + 1}/${session.length}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: scheme.primary,
+                          fontSize: AppType.caption,
+                          fontWeight: AppType.weightSemibold,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ),
-          ],
-          const Spacer(),
+          ),
           _reorderButton(scheme),
           _clearButton(scheme),
         ],

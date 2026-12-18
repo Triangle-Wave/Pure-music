@@ -9,10 +9,10 @@ import 'package:pure_music/core/network_proxy.dart';
 import 'package:pure_music/core/settings/settings_decoder.dart';
 import 'package:pure_music/core/settings/settings_types.dart';
 import 'package:pure_music/core/window_placement.dart';
-import 'package:pure_music/native/rust/api/system_theme.dart';
 import 'package:pure_music/core/enums.dart';
 import 'package:pure_music/core/utils.dart';
 import 'package:pure_music/core/zh_converter.dart';
+import 'package:pure_music/native/rust/api/system_theme.dart';
 import 'package:pure_music/lyric/lyric_source.dart';
 import 'package:pure_music/lyric/lyric_tag_word_format.dart';
 import 'package:flutter/material.dart';
@@ -209,6 +209,71 @@ class RebuildNotifier extends ChangeNotifier {
   void rebuild() => notifyListeners();
 }
 
+/// 全局歌词匹配方式。
+enum LyricMatchMode {
+  /// 先找本地，本地没有再去在线源。
+  localFirst,
+
+  /// 先找在线源，在线失败再回本地。
+  onlineFirst,
+
+  /// 只用本地 / 内嵌。
+  localOnly,
+
+  /// 只用在线源。
+  onlineOnly,
+}
+
+/// 单个在线歌词源在自动匹配和手动搜索里的使用方式。
+enum OnlineLyricSourceMode {
+  /// 参与自动匹配，也出现在手动搜索里。
+  auto,
+
+  /// 只出现在手动搜索里，不参与自动匹配。
+  manualOnly,
+
+  /// 完全关闭。
+  off,
+}
+
+enum LyricLookupStep { local, online }
+
+/// 本地 / 在线的尝试顺序，纯函数，方便单测。
+List<LyricLookupStep> lyricLookupSteps(LyricMatchMode mode) => switch (mode) {
+  LyricMatchMode.localFirst => const [
+    LyricLookupStep.local,
+    LyricLookupStep.online,
+  ],
+  LyricMatchMode.onlineFirst => const [
+    LyricLookupStep.online,
+    LyricLookupStep.local,
+  ],
+  LyricMatchMode.localOnly => const [LyricLookupStep.local],
+  LyricMatchMode.onlineOnly => const [LyricLookupStep.online],
+};
+
+/// 读全局匹配方式：新键优先，否则按旧 `LocalLyricFirst` 迁移，都没有返回 null。
+/// 纯函数，方便单测。
+@visibleForTesting
+LyricMatchMode? lyricMatchModeFromSettings(
+  Object? modeValue,
+  Object? legacyLocalLyricFirst,
+) {
+  if (modeValue != null) {
+    return normalizedSettingEnumValue(
+      modeValue,
+      LyricMatchMode.values,
+      fallback: LyricMatchMode.localFirst,
+    );
+  }
+  if (legacyLocalLyricFirst != null) {
+    return normalizedBoolSetting(legacyLocalLyricFirst, defaultValue: true)
+        ? LyricMatchMode.localFirst
+        : LyricMatchMode.onlineFirst;
+  }
+  return null;
+}
+
 class AppSettings {
   static final rebuildNotifier = RebuildNotifier();
   static final backgroundNotifier = RebuildNotifier();
@@ -239,18 +304,53 @@ class AppSettings {
   bool enableFeatArtistSplit = false;
   Map<String, String> artistAliases = {};
 
-  bool localLyricFirst = true;
-  LyricSourceType preferredOnlineSource = LyricSourceType.qq;
+  LyricMatchMode lyricMatchMode = LyricMatchMode.localFirst;
+
+  static const List<LyricSourceType> _onlineLyricSourceTypes = [
+    LyricSourceType.qq,
+    LyricSourceType.kugou,
+    LyricSourceType.ne,
+    LyricSourceType.amll,
+  ];
+
+  List<LyricSourceType> onlineLyricSourceOrder = List.of(
+    _onlineLyricSourceTypes,
+  );
+  Map<LyricSourceType, OnlineLyricSourceMode> onlineLyricSourceModes = {
+    for (final source in _onlineLyricSourceTypes)
+      source: OnlineLyricSourceMode.auto,
+  };
+
+  /// 参与自动匹配的在线源，按用户顺序。
+  List<LyricSourceType> get autoOnlineLyricSourcesInOrder => [
+    for (final source in onlineLyricSourceOrder)
+      if (onlineLyricSourceModes[source] == OnlineLyricSourceMode.auto)
+        source,
+  ];
+
+  /// 弹窗里可查询的在线源（自动 + 仅手动），按用户顺序。
+  List<LyricSourceType> get searchableOnlineLyricSourcesInOrder => [
+    for (final source in onlineLyricSourceOrder)
+      if (onlineLyricSourceModes[source] != OnlineLyricSourceMode.off)
+        source,
+  ];
+
+  bool isOnlineLyricSourceAvailable(LyricSourceType source) =>
+      onlineLyricSourceModes[source] != OnlineLyricSourceMode.off;
+
   bool showTranslation = true;
   bool showRomanization = true;
   bool autoRomanizeLyric = true;
   bool keepLyricMetadata = true;
+  bool lyricBalancedWrap = true;
   bool showDesktopLyricRoman = true;
   int desktopLyricRomanPosition = 1;
   bool desktopShowTranslation = true;
   int desktopLyricTranslationPosition = 1;
   bool desktopShowNowPlayingInfo = true;
   bool desktopFollowWindow = true;
+  bool desktopAutoHideSongInfo = false;
+  bool desktopShowNextSongPreview = false;
   bool desktopHideOnPause = false;
   bool desktopHoverHide = false;
   bool desktopHoverUnlock = true;
@@ -297,6 +397,7 @@ class AppSettings {
   bool showSpectrumBar = false;
   bool useMaterialYouForSpectrumBar = false;
   bool circlePlaybackCover = false;
+  bool pauseCoverScale = true;
   TopBarLyricAnimation topBarLyricAnimation = TopBarLyricAnimation.slideUp;
   bool enableCoverColorExtraction = true;
   ThemeColorSource themeColorSource = ThemeColorSource.cover;
@@ -333,6 +434,8 @@ class AppSettings {
   bool windowCloseBehaviorChosen = false;
   bool windowAlwaysOnTop = false;
   bool preventSleepOnNowPlaying = false;
+  // 2.3.5 的激进内存管理：最小化/托盘 5 分钟后无条件换出工作集。
+  bool aggressiveMemoryTrim = false;
   bool rememberPlaybackPosition = false;
   String lastSearchQuery = '';
 
@@ -535,12 +638,87 @@ class AppSettings {
       settingsMap['CirclePlaybackCover'],
       defaultValue: false,
     );
+    _instance.pauseCoverScale = normalizedBoolSetting(
+      settingsMap['PauseCoverScale'],
+      defaultValue: true,
+    );
     _instance.globalHotkeysEnabled = normalizedBoolSetting(
       settingsMap['GlobalHotkeysEnabled'],
       defaultValue: false,
     );
     _instance.inAppHotkeys = decodeInAppHotkeys(settingsMap['InAppHotkeys']);
     _instance.globalHotkeys = decodeGlobalHotkeys(settingsMap['GlobalHotkeys']);
+  }
+
+  static List<LyricSourceType> _normalizedOnlineLyricSourceOrder(
+    Object? value,
+  ) {
+    final result = <LyricSourceType>[];
+    if (value is Iterable) {
+      for (final item in value) {
+        final source = normalizedSettingEnumValue(item, LyricSourceType.values);
+        if (source != null &&
+            _onlineLyricSourceTypes.contains(source) &&
+            !result.contains(source)) {
+          result.add(source);
+        }
+      }
+    }
+    for (final source in _onlineLyricSourceTypes) {
+      if (!result.contains(source)) result.add(source);
+    }
+    return result;
+  }
+
+  static Map<LyricSourceType, OnlineLyricSourceMode>
+  _normalizedOnlineLyricSourceModes(Object? value) {
+    final result = <LyricSourceType, OnlineLyricSourceMode>{
+      for (final source in _onlineLyricSourceTypes)
+        source: OnlineLyricSourceMode.auto,
+    };
+    if (value is Map) {
+      for (final entry in value.entries) {
+        final source = normalizedSettingEnumValue(
+          entry.key,
+          LyricSourceType.values,
+        );
+        if (source == null || !_onlineLyricSourceTypes.contains(source)) {
+          continue;
+        }
+        final mode = normalizedSettingEnumValue(
+          entry.value,
+          OnlineLyricSourceMode.values,
+        );
+        if (mode != null) result[source] = mode;
+      }
+    }
+    return result;
+  }
+
+  /// 旧配置 `OnlineLyricSourceEnabled` → 每源三态；空集合按旧逻辑保底第一个源。
+  @visibleForTesting
+  static Map<LyricSourceType, OnlineLyricSourceMode>
+  onlineLyricSourceModesFromLegacyEnabled(
+    Object? value,
+    List<LyricSourceType> order,
+  ) {
+    final enabled = <LyricSourceType>{};
+    if (value is Iterable) {
+      for (final item in value) {
+        final source = normalizedSettingEnumValue(item, LyricSourceType.values);
+        if (source != null && _onlineLyricSourceTypes.contains(source)) {
+          enabled.add(source);
+        }
+      }
+    }
+    // 旧版保证至少开一个源，迁移时保留这个行为。
+    if (enabled.isEmpty) enabled.add(order.first);
+    return {
+      for (final source in _onlineLyricSourceTypes)
+        source: enabled.contains(source)
+            ? OnlineLyricSourceMode.auto
+            : OnlineLyricSourceMode.off,
+    };
   }
 
   static void _readLyricPreferenceSettings(Map<String, dynamic> settingsMap) {
@@ -567,21 +745,46 @@ class AppSettings {
     }
     _instance.syncArtistSplitPattern();
 
+    final modeValue = settingsMap['LyricMatchMode'];
     final llf = settingsMap['LocalLyricFirst'];
-    if (llf != null) {
-      _instance.localLyricFirst = normalizedBoolSetting(
-        llf,
-        defaultValue: true,
-      );
-    }
+    _instance.lyricMatchMode =
+        lyricMatchModeFromSettings(modeValue, llf) ??
+        _instance.lyricMatchMode;
 
-    final pos = settingsMap['PreferredOnlineSource'];
-    if (pos != null) {
-      _instance.preferredOnlineSource = normalizedSettingEnumValue(
-        pos,
+    final sourceOrder = settingsMap['OnlineLyricSourceOrder'];
+    final sourceModes = settingsMap['OnlineLyricSourceModes'];
+    final enabledSources = settingsMap['OnlineLyricSourceEnabled'];
+    final legacyPreferred = settingsMap['PreferredOnlineSource'];
+    if (sourceOrder != null) {
+      _instance.onlineLyricSourceOrder = _normalizedOnlineLyricSourceOrder(
+        sourceOrder,
+      );
+    } else if (legacyPreferred != null) {
+      final preferred = normalizedSettingEnumValue(
+        legacyPreferred,
         LyricSourceType.values,
         fallback: LyricSourceType.qq,
       )!;
+      _instance.onlineLyricSourceOrder = [
+        if (_onlineLyricSourceTypes.contains(preferred)) preferred,
+        for (final source in _onlineLyricSourceTypes)
+          if (source != preferred) source,
+      ];
+    }
+    if (sourceModes != null) {
+      _instance.onlineLyricSourceModes = _normalizedOnlineLyricSourceModes(
+        sourceModes,
+      );
+    } else if (enabledSources != null) {
+      _instance.onlineLyricSourceModes = onlineLyricSourceModesFromLegacyEnabled(
+        enabledSources,
+        _instance.onlineLyricSourceOrder,
+      );
+    } else if (legacyPreferred != null) {
+      _instance.onlineLyricSourceModes = {
+        for (final source in _onlineLyricSourceTypes)
+          source: OnlineLyricSourceMode.auto,
+      };
     }
 
     final st = settingsMap['ShowTranslation'];
@@ -606,6 +809,13 @@ class AppSettings {
     if (klm != null) {
       _instance.keepLyricMetadata = normalizedBoolSetting(
         klm,
+        defaultValue: true,
+      );
+    }
+    final lbw = settingsMap['LyricBalancedWrap'];
+    if (lbw != null) {
+      _instance.lyricBalancedWrap = normalizedBoolSetting(
+        lbw,
         defaultValue: true,
       );
     }
@@ -895,6 +1105,10 @@ class AppSettings {
       settingsMap['PreventSleepOnNowPlaying'],
       defaultValue: false,
     );
+    _instance.aggressiveMemoryTrim = normalizedBoolSetting(
+      settingsMap['AggressiveMemoryTrim'],
+      defaultValue: false,
+    );
     _instance.rememberPlaybackPosition = normalizedBoolSetting(
       settingsMap['RememberPlaybackPosition'],
       defaultValue: false,
@@ -950,6 +1164,22 @@ class AppSettings {
       _instance.desktopShowNowPlayingInfo = normalizedBoolSetting(
         dsnp,
         defaultValue: true,
+      );
+    }
+
+    final dash = settingsMap['DesktopAutoHideSongInfo'];
+    if (dash != null) {
+      _instance.desktopAutoHideSongInfo = normalizedBoolSetting(
+        dash,
+        defaultValue: false,
+      );
+    }
+
+    final dsnsp = settingsMap['DesktopShowNextSongPreview'];
+    if (dsnsp != null) {
+      _instance.desktopShowNextSongPreview = normalizedBoolSetting(
+        dsnsp,
+        defaultValue: false,
       );
     }
   }
@@ -1257,6 +1487,7 @@ class AppSettings {
     'AlwaysShowNowPlayingControls': alwaysShowNowPlayingControls,
     'AlwaysShowNowPlayingTransport': alwaysShowNowPlayingTransport,
     'CirclePlaybackCover': circlePlaybackCover,
+    'PauseCoverScale': pauseCoverScale,
     ...encodeHotkeySettings(
       globalEnabled: globalHotkeysEnabled,
       inApp: inAppHotkeys,
@@ -1269,12 +1500,20 @@ class AppSettings {
     'ArtistNoSplitNames': artistNoSplitNames,
     'EnableFeatArtistSplit': enableFeatArtistSplit,
     'ArtistAliases': artistAliases,
-    'LocalLyricFirst': localLyricFirst,
-    'PreferredOnlineSource': preferredOnlineSource.name,
+    'LyricMatchMode': lyricMatchMode.name,
+    'OnlineLyricSourceOrder': [
+      for (final source in onlineLyricSourceOrder) source.name,
+    ],
+    'OnlineLyricSourceModes': {
+      for (final source in _onlineLyricSourceTypes)
+        source.name:
+            (onlineLyricSourceModes[source] ?? OnlineLyricSourceMode.auto).name,
+    },
     'ShowTranslation': showTranslation,
     'ShowRomanization': showRomanization,
     'AutoRomanizeLyric': autoRomanizeLyric,
     'KeepLyricMetadata': keepLyricMetadata,
+    'LyricBalancedWrap': lyricBalancedWrap,
     'ZhConversionMode': zhConversionMode.name,
     'PromptWriteLyricToTagDelay': promptWriteLyricToTagDelay,
     'LyricWriteMode': lyricWriteMode.name,
@@ -1294,6 +1533,8 @@ class AppSettings {
     'DesktopLyricTranslationPosition': desktopLyricTranslationPosition,
     'DesktopShowNowPlayingInfo': desktopShowNowPlayingInfo,
     'DesktopFollowWindow': desktopFollowWindow,
+    'DesktopAutoHideSongInfo': desktopAutoHideSongInfo,
+    'DesktopShowNextSongPreview': desktopShowNextSongPreview,
     'DesktopHideOnPause': desktopHideOnPause,
     'DesktopHoverHide': desktopHoverHide,
     'DesktopHoverUnlock': desktopHoverUnlock,
@@ -1355,6 +1596,7 @@ class AppSettings {
     'LyricFontFamily': lyricFontFamily,
     'LyricFontPath': lyricFontPath,
     'PreventSleepOnNowPlaying': preventSleepOnNowPlaying,
+    'AggressiveMemoryTrim': aggressiveMemoryTrim,
     'RememberPlaybackPosition': rememberPlaybackPosition,
     'MidiSoundfontPath': midiSoundfontPath,
     'LastSearchQuery': lastSearchQuery,

@@ -3,9 +3,10 @@
 import 'dart:io';
 import 'dart:ui';
 
-import 'package:pure_music/core/now_playing_overlay_state.dart';
 import 'package:pure_music/core/preference.dart';
+import 'package:pure_music/core/now_playing_overlay_state.dart';
 import 'package:pure_music/core/settings.dart';
+import 'package:pure_music/core/window_render_gate.dart';
 import 'package:pure_music/component/mini_now_playing.dart';
 import 'package:pure_music/component/motion.dart';
 import 'package:pure_music/component/responsive_builder.dart';
@@ -91,6 +92,29 @@ Future<double> _resolveBackgroundLuminance(String path) async {
   }
 }
 
+final Map<double, ImageFilter> _downsampledBlurCache = {};
+
+/// 整窗高斯先缩到 1/4 再模糊，观感半径不变，采样量降到 1/16。
+ImageFilter _downsampledBlurFilter(double sigma) {
+  final cached = _downsampledBlurCache[sigma];
+  if (cached != null) return cached;
+  const scale = 0.25;
+  final scaleDown = Matrix4.diagonal3Values(scale, scale, 1).storage;
+  final scaleUp = Matrix4.diagonal3Values(1 / scale, 1 / scale, 1).storage;
+  final filter = ImageFilter.compose(
+    inner: ImageFilter.compose(
+      inner: ImageFilter.matrix(scaleDown, filterQuality: FilterQuality.low),
+      outer: ImageFilter.blur(
+        sigmaX: sigma * scale,
+        sigmaY: sigma * scale,
+        tileMode: TileMode.clamp,
+      ),
+    ),
+    outer: ImageFilter.matrix(scaleUp, filterQuality: FilterQuality.low),
+  );
+  return _downsampledBlurCache[sigma] = filter;
+}
+
 class _AppBackground extends StatefulWidget {
   const _AppBackground({
     required this.fallbackColor,
@@ -144,21 +168,26 @@ class _AppBackgroundState extends State<_AppBackground> {
         : 0.25 + 0.2 * (1 - _imageLuminance);
     return ValueListenableBuilder<bool>(
       valueListenable: nowPlayingOverlayShown,
-      builder: (context, overlayShown, _) {
-        if (settings.appWindowTransparent) {
-          return _transparentShell(settings);
-        }
-        return _imageShell(
-          settings,
-          maskColor,
-          maskAlpha,
-          overlayShown ? null : widget.imagePath,
-        );
-      },
+      builder: (context, overlayShown, _) => ValueListenableBuilder<bool>(
+        valueListenable: WindowRenderGate.instance.framesEnabled,
+        builder: (context, windowVisible, _) {
+          if (settings.appWindowTransparent) {
+            return _transparentShell(settings, windowVisible);
+          }
+          final imagePath = overlayShown ? null : widget.imagePath;
+          return _imageShell(
+            settings,
+            maskColor,
+            maskAlpha,
+            windowVisible,
+            imagePath,
+          );
+        },
+      ),
     );
   }
 
-  Widget _transparentShell(AppSettings settings) {
+  Widget _transparentShell(AppSettings settings, bool windowVisible) {
     final bgColor = widget.fallbackColor.withValues(
       alpha: settings.appWindowOpacity,
     );
@@ -167,13 +196,9 @@ class _AppBackgroundState extends State<_AppBackground> {
       fit: StackFit.expand,
       children: [
         ColoredBox(color: bgColor),
-        if (windowBlur > 0)
+        if (windowBlur > 0 && windowVisible)
           BackdropFilter(
-            filter: ImageFilter.blur(
-              sigmaX: windowBlur,
-              sigmaY: windowBlur,
-              tileMode: TileMode.clamp,
-            ),
+            filter: _downsampledBlurFilter(windowBlur),
             child: widget.child,
           )
         else
@@ -186,6 +211,7 @@ class _AppBackgroundState extends State<_AppBackground> {
     AppSettings settings,
     Color maskColor,
     double maskAlpha,
+    bool windowVisible,
     String? imagePath,
   ) {
     final blur = settings.appBackgroundImageBlur;
@@ -194,12 +220,13 @@ class _AppBackgroundState extends State<_AppBackground> {
       children: [
         ColoredBox(color: widget.fallbackColor),
         if (imagePath != null) ...[
+          // 背景图是静态的：单独成层，页面每帧重绘时不用重新执行整窗模糊
           RepaintBoundary(
             child: Opacity(
               opacity: settings.appBackgroundImageOpacity,
-              child: blur > 0
+              child: blur > 0 && windowVisible
                   ? _blurredBackground(context, imagePath, blur)
-                  : _backgroundImage(imagePath),
+                  : _backgroundImage(context, imagePath),
             ),
           ),
           AnimatedContainer(
@@ -223,32 +250,40 @@ class _AppBackgroundState extends State<_AppBackground> {
         : blur >= 8
         ? 2
         : 1;
-    final viewportWidth = MediaQuery.sizeOf(context).width;
-    final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
     return ImageFiltered(
-      imageFilter: ImageFilter.blur(
-        sigmaX: blur,
-        sigmaY: blur,
-        tileMode: TileMode.clamp,
-      ),
-      child: Image.file(
-        File(imagePath),
-        fit: BoxFit.cover,
-        filterQuality: FilterQuality.medium,
-        gaplessPlayback: true,
-        errorBuilder: (_, _, _) => const SizedBox.shrink(),
-        cacheWidth: (viewportWidth * devicePixelRatio / downsample).round(),
-      ),
+      imageFilter: _downsampledBlurFilter(blur),
+      child: _backgroundImage(context, imagePath, downsample: downsample),
     );
   }
 
-  Widget _backgroundImage(String imagePath) => Image.file(
-    File(imagePath),
-    fit: BoxFit.cover,
-    filterQuality: FilterQuality.medium,
-    gaplessPlayback: true,
-    errorBuilder: (_, _, _) => const SizedBox.shrink(),
-  );
+  /// 背景图解码宽度上限：2016 是原图 4032 的一半，解码约 9.7MB。
+  /// 不限宽时 4032×2415 解出 37MB，比 imageCache 的 24MB 预算还大，
+  /// 每次重建都要重解，还会把之前缓存的封面全部挤掉。
+  static const int _maxBackgroundDecodeWidth = 2016;
+
+  Widget _backgroundImage(
+    BuildContext context,
+    String imagePath, {
+    int downsample = 1,
+  }) {
+    final viewportWidth = MediaQuery.sizeOf(context).width;
+    final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
+    final decodedWidth = (viewportWidth * devicePixelRatio / downsample)
+        .round()
+        .clamp(1, _maxBackgroundDecodeWidth)
+        .toInt();
+    return Image(
+      image: ResizeImage(
+        FileImage(File(imagePath)),
+        width: decodedWidth,
+        allowUpscaling: false,
+      ),
+      fit: BoxFit.cover,
+      filterQuality: FilterQuality.medium,
+      gaplessPlayback: true,
+      errorBuilder: (_, _, _) => const SizedBox.shrink(),
+    );
+  }
 }
 
 class _AppShell_Small extends StatefulWidget {
@@ -402,9 +437,11 @@ class _AppShell_LargeState extends State<_AppShell_Large> {
                 tween: Tween<double>(end: expanded ? 1.0 : 0.0),
                 builder: (context, t, rail) =>
                     _railScaffold(t, rail!, pages!, expanded),
-                child: SideNav(
-                  navigationShell: widget.navigationShell,
-                  onExpandedChanged: _handleSidebarExpandedChanged,
+                child: ClipRect(
+                  child: SideNav(
+                    navigationShell: widget.navigationShell,
+                    onExpandedChanged: _handleSidebarExpandedChanged,
+                  ),
                 ),
               );
             },

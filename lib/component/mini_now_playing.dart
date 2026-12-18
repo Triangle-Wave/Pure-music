@@ -12,6 +12,7 @@ import 'package:pure_music/native/bass/bass_player.dart';
 import 'package:pure_music/core/design_tokens.dart';
 import 'package:pure_music/core/settings.dart';
 import 'package:pure_music/core/utils.dart';
+import 'package:pure_music/core/window_render_gate.dart';
 import 'package:pure_music/core/paths.dart' as app_paths;
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
@@ -389,8 +390,14 @@ class _NowPlayingForegroundState extends State<_NowPlayingForeground> {
   }
 
   Widget _cover(Audio nowPlaying, bool heroEnabled) {
+    // 播放页开着圆形封面时这里也用圆形裁剪：Hero 飞行两端形状一致，
+    // 否则飞行中是方形内容套圆角，落点瞬间变方，观感突兀。
+    final circle = AppSettings.instance.circlePlaybackCover;
+    final borderRadius = circle
+        ? BorderRadius.circular(Spacing.xl)
+        : AppRadius.smCircular;
     final cover = ClipRRect(
-      borderRadius: AppRadius.smCircular,
+      borderRadius: borderRadius,
       child: SizedBox(
         width: 48.0,
         height: 48.0,
@@ -691,10 +698,23 @@ class _MiniTimeTextState extends State<_MiniTimeText> {
     playbackService.playerStateNotifier.addListener(_syncTimer);
     playbackService.nowPlayingNotifier.addListener(_onNowPlayingChanged);
     playbackService.positionSyncNotifier.addListener(_onPositionSync);
+    WindowRenderGate.instance.framesEnabled.addListener(_syncTimer);
+    WindowRenderGate.instance.backgroundIdle.addListener(_syncTimer);
     _syncTimer();
   }
 
+  /// 位置定时器不吃 TickerMode：最小化/托盘靠 framesEnabled，整窗被盖住靠
+  /// backgroundIdle，两条都要停。
+  bool get _driversEnabled =>
+      WindowRenderGate.instance.framesEnabled.value &&
+      !WindowRenderGate.instance.backgroundIdle.value;
+
   void _syncTimer() {
+    if (!_driversEnabled) {
+      _positionTimer?.cancel();
+      _positionTimer = null;
+      return;
+    }
     _syncNativePosition();
     final isPlaying =
         playbackService.playerStateNotifier.value == PlayerState.playing;
@@ -761,6 +781,8 @@ class _MiniTimeTextState extends State<_MiniTimeText> {
   }
 
   void _onPositionSync() {
+    // 窗口看不见时不排帧，回到可见由 _syncTimer 补一次。
+    if (!_driversEnabled) return;
     _syncNativePosition();
   }
 
@@ -777,6 +799,8 @@ class _MiniTimeTextState extends State<_MiniTimeText> {
     playbackService.playerStateNotifier.removeListener(_syncTimer);
     playbackService.nowPlayingNotifier.removeListener(_onNowPlayingChanged);
     playbackService.positionSyncNotifier.removeListener(_onPositionSync);
+    WindowRenderGate.instance.framesEnabled.removeListener(_syncTimer);
+    WindowRenderGate.instance.backgroundIdle.removeListener(_syncTimer);
     _positionTimer?.cancel();
     super.dispose();
   }
@@ -851,8 +875,13 @@ class _MiniCoverWidgetState extends State<_MiniCoverWidget> {
   @override
   Widget build(BuildContext context) {
     if (_cached != null) {
+      // 圆形封面开着时跟外层 _cover 保持一致，Hero 飞行两端形状才对得上。
+      final circle = AppSettings.instance.circlePlaybackCover;
+      final borderRadius = circle
+          ? BorderRadius.circular(Spacing.xl)
+          : AppRadius.smCircular;
       return ClipRRect(
-        borderRadius: AppRadius.smCircular,
+        borderRadius: borderRadius,
         child: Image.memory(
           _cached!,
           width: 48.0,
@@ -867,6 +896,7 @@ class _MiniCoverWidgetState extends State<_MiniCoverWidget> {
   }
 
   Widget _placeholder(BuildContext context) {
+    final circle = AppSettings.instance.circlePlaybackCover;
     return Container(
       width: 48.0,
       height: 48.0,
@@ -874,7 +904,9 @@ class _MiniCoverWidgetState extends State<_MiniCoverWidget> {
         color: Theme.of(
           context,
         ).colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
-        borderRadius: AppRadius.smCircular,
+        borderRadius: circle
+            ? BorderRadius.circular(Spacing.xl)
+            : AppRadius.smCircular,
       ),
     );
   }

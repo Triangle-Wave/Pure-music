@@ -3,7 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/physics.dart' show FrictionSimulation, Tolerance;
 import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/widgets.dart';
-import 'package:pure_music/component/motion.dart' show SidebarMotionScope, StackedEffectScope;
+import 'package:pure_music/component/motion.dart' show StackedEffectScope;
 import 'package:pure_music/core/settings.dart' show AppSettings;
 
 bool _usesSmoothScrollPhysics(ScrollPhysics physics) {
@@ -143,38 +143,6 @@ int maxExtentGridCrossAxisCount({
   );
 }
 
-/// 堆叠行的过渡进度数据。
-typedef _StackedProgress = ({
-  double topProgress,
-  double bottomProgress,
-  double progress,
-});
-
-/// 计算堆叠行的过渡进度，供各视图短路判断与 [StackedItemTransform] 复用。
-_StackedProgress _stackedProgressValues({
-  required double itemTop,
-  required double itemExtent,
-  required double viewportHeight,
-}) {
-  // 过渡区取 2 倍行高，让缩放淡出更从容。
-  final transitionExtent = itemExtent * 2.0;
-
-  // 顶部滚出进度：行顶滚出越多值越大。
-  final topProgress = (-itemTop / transitionExtent).clamp(0.0, 1.0);
-  // 底部进入进度：行底未进入视口的部分占比。
-  final bottomProgress =
-      ((itemTop - (viewportHeight - itemExtent)) / transitionExtent).clamp(
-        0.0,
-        1.0,
-      );
-
-  return (
-    topProgress: topProgress,
-    bottomProgress: bottomProgress,
-    progress: math.max(topProgress, bottomProgress),
-  );
-}
-
 /// 堆叠滚动效果列表。
 ///
 /// 滚动时，滚出视口顶部的行逐渐缩小并淡出（像卡片被压到后面），
@@ -182,8 +150,7 @@ _StackedProgress _stackedProgressValues({
 /// 行在视口中部的正常位置保持原尺寸与不透明度。
 ///
 /// 行高固定（[itemExtent]），变换只作用于绘制，不改变布局。
-/// 每个行用独立的 [AnimatedBuilder] 监听滚动，行内容通过 [child] 缓存，
-/// 滚动时只重建轻量的变换层，行内容本身不参与重建。
+/// 每行按自身进度独立监听滚动：视口内的行不重建，过渡带内的行只重建轻量变换层。
 /// 列表滚动由 [SmoothScrollPhysics] 平滑驱动，变换与位置严格同步。
 class StackedListView extends StatelessWidget {
   const StackedListView({
@@ -226,40 +193,127 @@ class StackedListView extends StatelessWidget {
   Widget _itemAt(BuildContext context, int index, bool reduceMotion) {
     final child = itemBuilder(context, index);
     if (reduceMotion) return child;
-    return AnimatedBuilder(
-      animation: controller,
+    return _StackedRowSlot(
+      controller: controller,
+      itemTopBase: index * itemExtent,
+      itemExtent: itemExtent,
       child: child,
-      builder: (context, child) => _stackedItem(child!, index),
     );
   }
+}
 
-  Widget _stackedItem(Widget child, int index) {
-    final attached = controller.positions;
-    if (attached.length != 1) {
-      if (attached.isEmpty) return child;
+/// 行的堆叠进度：0 表示无视差；负值顶部过渡，正值底部过渡；绝对值 1 表示已离开过渡带。
+double _stackedRowProgress({
+  required double itemTop,
+  required double itemExtent,
+  required double viewportHeight,
+}) {
+  if (viewportHeight < itemExtent * 2) return 0.0;
+  // 过渡区取 2 倍行高，让缩放淡出更从容。
+  final transitionExtent = itemExtent * 2.0;
+  // 顶部滚出进度：行顶滚出越多值越大。
+  final topProgress = (-itemTop / transitionExtent).clamp(0.0, 1.0);
+  // 底部进入进度：行底未进入视口的部分占比。
+  final bottomProgress =
+      ((itemTop - (viewportHeight - itemExtent)) / transitionExtent).clamp(
+        0.0,
+        1.0,
+      );
+  final progress = math.max(topProgress, bottomProgress).toDouble();
+  if (progress <= 0.0) return 0.0;
+  return topProgress > bottomProgress ? -progress : progress;
+}
+
+/// 只在自身堆叠进度变化时重建的行。
+///
+/// 视口内的行进度恒为 0，滚动时不再逐帧重建；行离开过渡带时只重建一次。
+class _StackedRowSlot extends StatefulWidget {
+  const _StackedRowSlot({
+    required this.controller,
+    required this.itemTopBase,
+    required this.itemExtent,
+    required this.child,
+  });
+
+  final ScrollController controller;
+
+  /// 未减滚动偏移的行顶。
+  final double itemTopBase;
+  final double itemExtent;
+  final Widget child;
+
+  @override
+  State<_StackedRowSlot> createState() => _StackedRowSlotState();
+}
+
+class _StackedRowSlotState extends State<_StackedRowSlot> {
+  final ValueNotifier<double> _progress = ValueNotifier<double>(0.0);
+  Size? _mediaSize;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_syncProgress);
+    _syncProgress();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 窗口缩放（如最大化）会改变列表视口高度，但滚动位置不会因此通知
+    // 监听者。借 MediaQuery 的尺寸变化作信号，在布局完成后按新的
+    // viewportDimension 重算一次；否则缓存区里已建好的行会保留按旧视口
+    // 算出的「已滚出视口」进度，底部出现空带。
+    final size = MediaQuery.sizeOf(context);
+    if (size == _mediaSize) return;
+    _mediaSize = size;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _syncProgress();
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant _StackedRowSlot oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_syncProgress);
+      widget.controller.addListener(_syncProgress);
     }
-    final position = attached.first;
-    final viewportHeight = position.viewportDimension;
-    if (viewportHeight < itemExtent * 2) return child;
-    final itemTop = index * itemExtent - position.pixels;
-    final values = _stackedProgressValues(
-      itemTop: itemTop,
-      itemExtent: itemExtent,
-      viewportHeight: viewportHeight,
-    );
-    if (values.progress <= 0.0) return child;
-    if (values.progress >= 1.0) {
-      // 隐藏滚出视口的内容，但保留行高，避免列表滚动范围被压缩。
-      return SizedBox(height: itemExtent, child: const SizedBox.shrink());
-    }
-    return StackedItemTransform(
-      itemTop: itemTop,
-      itemExtent: itemExtent,
-      viewportHeight: viewportHeight,
-      child: child,
-      precomputedTopProgress: values.topProgress,
-      precomputedBottomProgress: values.bottomProgress,
-      precomputedProgress: values.progress,
+    // 视口尺寸变化不一定会通知滚动控制器，重建时补算一次。
+    _syncProgress();
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_syncProgress);
+    _progress.dispose();
+    super.dispose();
+  }
+
+  void _syncProgress() {
+    final positions = widget.controller.positions;
+    final next = positions.isEmpty
+        ? 0.0
+        : _stackedRowProgress(
+            itemTop: widget.itemTopBase - positions.first.pixels,
+            itemExtent: widget.itemExtent,
+            viewportHeight: positions.first.viewportDimension,
+          );
+    if (_progress.value != next) _progress.value = next;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<double>(
+      valueListenable: _progress,
+      child: widget.child,
+      builder: (context, progress, child) => progress == 0.0
+          ? child!
+          : _StackedVisual(
+              signedProgress: progress,
+              itemExtent: widget.itemExtent,
+              child: child!,
+            ),
     );
   }
 }
@@ -376,30 +430,33 @@ class StackedGridView extends StatelessWidget {
   Widget build(BuildContext context) {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final physics = reduceMotion ? null : const SmoothScrollPhysics();
-    final metrics = _gridMetrics(context);
-    return StackedEffectScope(
-      child: ScrollConfiguration(
-        behavior: ScrollConfiguration.of(context).copyWith(physics: physics),
-        child: GridView.builder(
-          controller: controller,
-          padding: padding,
-          gridDelegate: gridDelegate,
-          itemCount: itemCount,
-          itemBuilder: (context, index) =>
-              _itemAt(context, index, metrics, reduceMotion),
-        ),
-      ),
+    // 列数必须和 GridView 实际布局用的列数一致，否则行号算偏后，
+    // 视口内的行会被当成已滚出视口而整行隐藏。用实际约束宽度算。
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final metrics = _gridMetrics(constraints.maxWidth);
+        return StackedEffectScope(
+          child: ScrollConfiguration(
+            behavior: ScrollConfiguration.of(context).copyWith(physics: physics),
+            child: GridView.builder(
+              controller: controller,
+              padding: padding,
+              gridDelegate: gridDelegate,
+              itemCount: itemCount,
+              itemBuilder: (context, index) =>
+                  _itemAt(context, index, metrics, reduceMotion),
+            ),
+          ),
+        );
+      },
     );
   }
 
   ({int crossAxisCount, double mainAxisStep}) _gridMetrics(
-    BuildContext context,
+    double viewportWidth,
   ) {
     final pad = padding?.horizontal ?? 0;
-    final columnExtent = math.max(
-      0.0,
-      SidebarMotionScope.columnLayoutWidthOf(context) - pad,
-    );
+    final columnExtent = math.max(0.0, viewportWidth - pad);
     final crossAxisCount = maxExtentGridCrossAxisCount(
       crossAxisExtent: columnExtent,
       maxCrossAxisExtent: gridDelegate.maxCrossAxisExtent,
@@ -428,41 +485,11 @@ class StackedGridView extends StatelessWidget {
     final child = itemBuilder(context, index);
     if (reduceMotion) return child;
     final row = index ~/ metrics.crossAxisCount;
-    return AnimatedBuilder(
-      animation: controller,
+    return _StackedRowSlot(
+      controller: controller,
+      itemTopBase: row * metrics.mainAxisStep,
+      itemExtent: metrics.mainAxisStep,
       child: child,
-      builder: (context, child) =>
-          _stackedItem(child!, row, metrics.mainAxisStep),
-    );
-  }
-
-  Widget _stackedItem(Widget child, int row, double mainAxisStep) {
-    final attached = controller.positions;
-    if (attached.length != 1) {
-      if (attached.isEmpty) return child;
-    }
-    final position = attached.first;
-    final viewportHeight = position.viewportDimension;
-    if (viewportHeight < mainAxisStep * 2) return child;
-    final itemTop = row * mainAxisStep - position.pixels;
-    final values = _stackedProgressValues(
-      itemTop: itemTop,
-      itemExtent: mainAxisStep,
-      viewportHeight: viewportHeight,
-    );
-    if (values.progress <= 0.0) return child;
-    if (values.progress >= 1.0) {
-      // 隐藏滚出视口的内容，但保留行高，避免列表滚动范围被压缩。
-      return SizedBox(height: mainAxisStep, child: const SizedBox.shrink());
-    }
-    return StackedItemTransform(
-      itemTop: itemTop,
-      itemExtent: mainAxisStep,
-      viewportHeight: viewportHeight,
-      child: child,
-      precomputedTopProgress: values.topProgress,
-      precomputedBottomProgress: values.bottomProgress,
-      precomputedProgress: values.progress,
     );
   }
 }
@@ -495,26 +522,11 @@ class StackedSliverItem extends StatelessWidget {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
     if (!enabled || reduceMotion) return child;
     return StackedEffectScope(
-      child: AnimatedBuilder(
-        animation: controller,
+      child: _StackedRowSlot(
+        controller: controller,
+        itemTopBase: leadingScrollExtent + rowIndex * itemExtent,
+        itemExtent: itemExtent,
         child: child,
-        builder: (context, child) {
-          final attached = controller.positions;
-          if (attached.length != 1) {
-            if (attached.isEmpty) return child!;
-          }
-          final position = attached.first;
-          final offset = position.pixels;
-          final viewportHeight = position.viewportDimension;
-          if (viewportHeight < itemExtent * 2) return child!;
-          final itemTop = leadingScrollExtent + rowIndex * itemExtent - offset;
-          return StackedItemTransform(
-            itemTop: itemTop,
-            itemExtent: itemExtent,
-            viewportHeight: viewportHeight,
-            child: child!,
-          );
-        },
       ),
     );
   }
@@ -527,9 +539,6 @@ class StackedItemTransform extends StatelessWidget {
     required this.itemExtent,
     required this.viewportHeight,
     required this.child,
-    this.precomputedTopProgress,
-    this.precomputedBottomProgress,
-    this.precomputedProgress,
   });
 
   /// 行顶相对视口顶部的偏移（滚出顶部为负，视口下方为正）。
@@ -538,46 +547,53 @@ class StackedItemTransform extends StatelessWidget {
   final double viewportHeight;
   final Widget child;
 
-  /// 调用方预先算好的进度，传入后 [build] 不再重复计算；
-  /// [StackedSliverItem] 等未预计算的调用方留空，由 [build] 按同样公式计算。
-  final double? precomputedTopProgress;
-  final double? precomputedBottomProgress;
-  final double? precomputedProgress;
+  @override
+  Widget build(BuildContext context) {
+    final signedProgress = _stackedRowProgress(
+      itemTop: itemTop,
+      itemExtent: itemExtent,
+      viewportHeight: viewportHeight,
+    );
+    if (signedProgress == 0.0) return child;
+    return _StackedVisual(
+      signedProgress: signedProgress,
+      itemExtent: itemExtent,
+      child: child,
+    );
+  }
+}
+
+/// 过渡带内的缩放淡出：只在进度非零时存在，进度归零即被换回原始行。
+class _StackedVisual extends StatelessWidget {
+  const _StackedVisual({
+    required this.signedProgress,
+    required this.itemExtent,
+    required this.child,
+  });
+
+  final double signedProgress;
+  final double itemExtent;
+  final Widget child;
 
   @override
   Widget build(BuildContext context) {
-    final double topProgress;
-    final double bottomProgress;
-    final double progress;
-    if (precomputedProgress != null &&
-        precomputedTopProgress != null &&
-        precomputedBottomProgress != null) {
-      topProgress = precomputedTopProgress!;
-      bottomProgress = precomputedBottomProgress!;
-      progress = precomputedProgress!;
-    } else {
-      final values = _stackedProgressValues(
-        itemTop: itemTop,
-        itemExtent: itemExtent,
-        viewportHeight: viewportHeight,
-      );
-      topProgress = values.topProgress;
-      bottomProgress = values.bottomProgress;
-      progress = values.progress;
-    }
-    if (progress <= 0.0) return child;
+    final progress = signedProgress.abs();
     if (progress >= 1.0) {
       // 隐藏滚出视口的内容，但保留行高，避免列表滚动范围被压缩。
       return SizedBox(height: itemExtent, child: const SizedBox.shrink());
     }
-
     final scale = 1.0 - (1.0 - StackedListView.maxShrink) * progress;
-    final alignment = topProgress > bottomProgress
+    final alignment = signedProgress < 0
         ? Alignment.topCenter
         : Alignment.bottomCenter;
     return Opacity(
       opacity: 1.0 - progress,
-      child: Transform.scale(scale: scale, alignment: alignment, child: child),
+      // 仅过渡期成层：saveLayer 只做合成，不再逐帧重录行内容，离开过渡带即移除。
+      child: Transform.scale(
+        scale: scale,
+        alignment: alignment,
+        child: RepaintBoundary(child: child),
+      ),
     );
   }
 }

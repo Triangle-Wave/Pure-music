@@ -80,10 +80,12 @@ class _NowPlayingLargePage extends StatelessWidget {
           _ => RepaintBoundary(
             child: Padding(
               padding: const EdgeInsets.only(right: 8.0),
-              child: VerticalLyricView(
-                enableEdgeSpacer: true,
-                currentLineAlignment: currentLineAlignment,
-              ),
+              child: PerfLayers.lyrics
+                  ? VerticalLyricView(
+                      enableEdgeSpacer: true,
+                      currentLineAlignment: currentLineAlignment,
+                    )
+                  : const SizedBox.shrink(),
             ),
           ),
         },
