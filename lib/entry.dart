@@ -22,6 +22,7 @@ import 'package:pure_music/page/playlists_page.dart';
 import 'package:pure_music/page/settings_page/check_update.dart';
 import 'package:pure_music/page/settings_page/create_issue.dart';
 import 'package:pure_music/page/stats_page/page.dart';
+import 'package:pure_music/page/stats_page/year_report/year_report_page.dart';
 import 'package:pure_music/page/hidden_songs_page.dart';
 import 'package:pure_music/page/settings_page/page.dart';
 import 'package:pure_music/page/settings_page/settings_tabs.dart';
@@ -313,6 +314,14 @@ class _EntryState extends State<Entry>
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _attachRouteLog();
+      final settingsNotice = AppSettings.takeStartupNotice();
+      if (settingsNotice != null) {
+        showTextOnSnackBar(
+          settingsNotice,
+          variant: ToastVariant.error,
+          duration: const Duration(seconds: 6),
+        );
+      }
       // 后台回声日志每 5 秒快照会触发 NVIDIA 驱动 GPU 读回并泄漏
       // Timer/Semaphore 句柄；默认不启动，排查时用 CP_ECHO_RECORD=1
       // 或设置页手动开启。
@@ -321,6 +330,11 @@ class _EntryState extends State<Entry>
       }
       // 任务栏缩略图自定义封面（主窗口已创建完成）
       TaskbarThumbnailService.instance.init();
+      // 设置里开了「启动时恢复上次状态」且上次退出时开着，这次启动接着开。
+      if (AppSettings.instance.desktopLyricRestoreOnLaunch &&
+          AppSettings.instance.desktopLyricEnabled) {
+        unawaited(PlayService.instance.desktopLyricService.startDesktopLyric());
+      }
       // 预编译播放页背景 shader，避免首次进入时卡顿。
       NowPlayingPage.precacheBackgrounds();
       // 启动后延迟检查更新
@@ -1024,6 +1038,32 @@ class _EntryState extends State<Entry>
           );
         },
       ),
+
+      /// annual listening report
+      GoRoute(
+        path: app_paths.STATS_YEAR_REPORT_PAGE,
+        pageBuilder: (context, state) {
+          final motionEnabled =
+              AppSettings.instance.enableContentTransitionMotion &&
+              !MediaQuery.disableAnimationsOf(context);
+          return CustomTransitionPage(
+            key: state.pageKey,
+            maintainState: false,
+            transitionDuration: motionEnabled
+                ? MotionDuration.medium
+                : Duration.zero,
+            reverseTransitionDuration: motionEnabled
+                ? MotionDuration.medium
+                : Duration.zero,
+            transitionsBuilder: (context, animation, _, child) {
+              if (!motionEnabled) return child;
+              return FadeTransition(opacity: animation, child: child);
+            },
+            child: const YearReportPage(),
+          );
+        },
+      ),
+
 
       /// welcoming page
       GoRoute(

@@ -9,7 +9,8 @@ import 'package:pure_music/lyric/ttml.dart';
 import 'package:pure_music/lyric/lyric_format.dart';
 import 'package:pure_music/lyric/metadata_detector.dart';
 import 'package:pure_music/lyric/roman_word_mapper.dart';
-import 'package:pure_music/native/rust/api/tag_reader.dart';
+import 'package:pure_music/native/rust/api/tag_reader.dart'
+    as rust_tag_reader;
 
 /// 被 [blankMetadataLines] 清空的元数据行不需要绘制；
 /// 由 [markMetadataLines] 只做标记、保留内容的元数据行照常绘制。
@@ -77,6 +78,8 @@ class EnhancedLrcLine extends SyncLyricLine {
     super.words, [
     super.translation,
     super.romanLyric,
+    List<SyncLyricWord>? romanWords,
+    super.secondary,
   ]);
 }
 
@@ -100,8 +103,10 @@ class LrcLine extends UnsyncLyricLine {
     bool isMetadata = false,
     super.translation,
     super.length,
-  }) : isBlank = requiredIsBlank {
+    String? secondary,
+  })  : isBlank = requiredIsBlank {
     this.isMetadata = isMetadata;
+    this.secondary = secondary;
   }
 
   static LrcLine defaultLine = LrcLine(
@@ -156,11 +161,26 @@ class LrcLine extends UnsyncLyricLine {
 
     final isMetadata = content.isNotEmpty && isLyricMetadataLine(content);
 
+    // 对唱：主文本带歌手前缀（"歌手N："）时拆出来，secondary 只存「歌手：」标签
+    String? duetLabel;
+    var primaryContent = content;
+    final duetMatch = duetLabelRe.firstMatch(primaryContent);
+    final duetName = duetMatch?.group(1)?.trim() ?? '';
+    if (duetMatch != null && duetName.isNotEmpty) {
+      final rest = duetMatch.group(2) ?? '';
+      // 歌手独占行（冒号后无正文）保留整行文本
+      if (rest.trim().isNotEmpty) {
+        duetLabel = '$duetName：';
+        primaryContent = rest;
+      }
+    }
+
     return LrcLine(
       Duration(milliseconds: max(inMilliseconds - (offset ?? 0), 0)),
-      content,
-      requiredIsBlank: content.isEmpty,
+      primaryContent,
+      requiredIsBlank: primaryContent.isEmpty,
       isMetadata: isMetadata,
+      secondary: duetLabel,
     );
   }
 }
@@ -787,6 +807,9 @@ class Lrc extends Lyric {
       }
     }
 
+    // 对唱：按歌手标签分左右声部（v1 左 / v2 右），无标签行继承上一个声部
+    assignDuetAgents(lines, duetSingerOf);
+
     // 插入间奏空白行（开头前奏 + 中间间奏）
     final linesWithInterludes = <LrcLine>[];
     const gapThreshold = Duration(milliseconds: 5000);
@@ -1271,6 +1294,33 @@ class Lrc extends Lyric {
   /// 解析带属性行的增强 LRC
   /// Format: word(startMs,durationMs)word2(start,duration) ...
   /// Attribute lines remain regular lyric rows; background vocals belong to TTML.
+  /// 读取 `[length:mm:ss.xx]` 歌曲总时长，用于末行结束时间。
+  static int? _parseSongLengthMs(List<String> lrcLines) {
+    final pattern = RegExp(
+      r'\[\s*length\s*:\s*([^\]]+)\]',
+      caseSensitive: false,
+    );
+    for (final line in lrcLines) {
+      final matched = pattern.firstMatch(line);
+      if (matched == null) continue;
+      final value = matched.group(1)?.trim() ?? '';
+      final parts = value.split(':');
+      if (parts.length < 2 || parts.length > 3) continue;
+      final minutes = int.tryParse(parts[0].trim());
+      if (minutes == null) continue;
+      if (parts.length == 3) {
+        final seconds = int.tryParse(parts[1].trim());
+        final fraction = double.tryParse('0.${parts[2].trim()}');
+        if (seconds == null || fraction == null) continue;
+        return ((minutes * 60 + seconds + fraction) * 1000).round();
+      }
+      final seconds = double.tryParse(parts[1].trim());
+      if (seconds == null) continue;
+      return ((minutes * 60 + seconds) * 1000).round();
+    }
+    return null;
+  }
+
   static Lyric? _parseWordTimedParenLrc(
     String lrc,
     LyricFormat source, {
@@ -1288,6 +1338,7 @@ class Lrc extends Lyric {
       break;
     }
     final offsetMs = offsetInMilliseconds ?? 0;
+    final lengthMs = _parseSongLengthMs(lrcLines);
 
     final timeTagRe = RegExp(r'\[(\d{1,2}):(\d{2}(?:\.\d{1,3})?)\]');
     final syllablePattern = RegExp(r'([^\(]*?)\((\d+),(\d+)\)');
@@ -1368,19 +1419,47 @@ class Lrc extends Lyric {
         continue;
       }
 
+      // 多时间戳行：逐词时间按相对或绝对规则平移到每个时间戳
+      final firstTimeMatch = timeMatches.first;
+      final firstMinute = int.tryParse(firstTimeMatch.group(1) ?? '');
+      final firstSec = double.tryParse(firstTimeMatch.group(2) ?? '');
+      final firstTimeRawMs = (firstMinute != null && firstSec != null)
+          ? ((firstMinute * 60 + firstSec) * 1000).round()
+          : null;
+      final firstSyllable = syllablePattern.firstMatch(contentRaw);
+      final firstWordRawMs = firstSyllable == null
+          ? null
+          : int.tryParse(firstSyllable.group(2) ?? '');
+      final isRelative = firstTimeRawMs != null &&
+          firstWordRawMs != null &&
+          firstWordRawMs < firstTimeRawMs;
+
       for (final m in timeMatches) {
         final minute = int.tryParse(m.group(1) ?? '');
         final sec = double.tryParse(m.group(2) ?? '');
         if (minute == null || sec == null) continue;
-        final lineStartMs = max(
-          ((minute * 60 + sec) * 1000).round() - offsetMs,
-          0,
-        );
+        final rawLineMs = ((minute * 60 + sec) * 1000).round();
+        final lineStartMs = max(rawLineMs - offsetMs, 0);
 
         if (filteredMetadataMs.contains(lineStartMs)) continue;
 
+        var content = contentRaw;
+        if (firstTimeRawMs != null && firstWordRawMs != null) {
+          final shiftMs = isRelative
+              ? rawLineMs
+              : max(rawLineMs - firstTimeRawMs, 0);
+          if (shiftMs != 0) {
+            content = content.replaceAllMapped(syllablePattern, (match) {
+              final start = int.tryParse(match.group(2) ?? '');
+              final dur = match.group(3) ?? '';
+              if (start == null) return match.group(0)!;
+              return '${match.group(1)}(${start + shiftMs},$dur)';
+            });
+          }
+        }
+
         rawLines.add(
-          _EnhancedLrcRawLine(Duration(milliseconds: lineStartMs), contentRaw),
+          _EnhancedLrcRawLine(Duration(milliseconds: lineStartMs), content),
         );
       }
     }
@@ -1395,7 +1474,7 @@ class Lrc extends Lyric {
       final rlMs = rl.start.inMilliseconds;
       int? foundIndex;
       for (int i = 0; i < groupStartTimes.length; i++) {
-        if ((rlMs - groupStartTimes[i].inMilliseconds).abs() < 50) {
+        if ((rlMs - groupStartTimes[i].inMilliseconds).abs() <= 150) {
           foundIndex = i;
           break;
         }
@@ -1433,7 +1512,18 @@ class Lrc extends Lyric {
 
       // First main line is the primary text
       if (mainLines.isEmpty) continue;
-      final primaryContent = mainLines.first;
+      // 对唱：主文本带歌手前缀（"歌手N："）时拆出歌手名；剥 <mm:ss.xxx> 时间标签再匹配
+      String? duetLabel;
+      var primaryContent = mainLines.first.replaceAll(RegExp(r'<\d{1,2}:\d{2}(?:\.\d{1,3})?>'), '');
+      final duetMatch = duetLabelRe.firstMatch(primaryContent);
+      final duetName = duetMatch?.group(1)?.trim() ?? '';
+      if (duetMatch != null && duetName.isNotEmpty) {
+        final rest = duetMatch.group(2) ?? '';
+        if (rest.trim().isNotEmpty) {
+          duetLabel = '$duetName：';
+          primaryContent = rest;
+        }
+      }
       final primaryWords = <EnhancedLrcWord>[];
 
       // Parse syllable timestamps from primary
@@ -1512,6 +1602,9 @@ class Lrc extends Lyric {
         Duration.zero,
         primaryWords,
         translations.isEmpty ? null : translations.join(separator ?? '┃'),
+        null,
+        null,
+        duetLabel,
       );
 
       parsedLines.add(line);
@@ -1548,9 +1641,15 @@ class Lrc extends Lyric {
       final nextStart = i < parsedLines.length - 1
           ? parsedLines[i + 1].start
           : null;
-      final lineLen = nextStart == null
-          ? const Duration(seconds: 5)
-          : (nextStart - line.start);
+      final Duration lineEnd;
+      if (nextStart != null) {
+        lineEnd = nextStart;
+      } else if (lengthMs != null && lengthMs > line.start.inMilliseconds) {
+        lineEnd = Duration(milliseconds: lengthMs);
+      } else {
+        lineEnd = line.start + const Duration(seconds: 5);
+      }
+      final lineLen = lineEnd - line.start;
       line.length = lineLen.isNegative ? Duration.zero : lineLen;
 
       // Fill word durations
@@ -1562,9 +1661,16 @@ class Lrc extends Lyric {
               ? words[j + 1].start
               : null;
 
-          // 修复：最后一个词不要用 line.length（会拉长到下一行），而是用合理的估计值
-          final end =
-              nextWordStart ?? (curr.start + const Duration(milliseconds: 500));
+          // 末词落在行尾（有 [length:] 时取总时长），否则沿用短估计值
+          Duration end;
+          if (nextWordStart != null) {
+            end = nextWordStart;
+          } else if (nextStart == null && lineEnd > curr.start) {
+            end = lineEnd;
+          } else {
+            end = curr.start + const Duration(milliseconds: 500);
+          }
+          if (end > lineEnd && lineEnd > curr.start) end = lineEnd;
 
           final d = end - curr.start;
           curr.length = d.isNegative
@@ -1572,6 +1678,10 @@ class Lrc extends Lyric {
               : (d < const Duration(milliseconds: 50)
                     ? const Duration(milliseconds: 50)
                     : d);
+        } else if (curr.start + curr.length > lineEnd &&
+            lineEnd > curr.start) {
+          // 显式时长不越过行尾（下一行起点 / 歌曲总时长）
+          curr.length = lineEnd - curr.start;
         }
       }
     }
@@ -1629,6 +1739,9 @@ class Lrc extends Lyric {
       }
     }
 
+    // 对唱：按歌手标签分左右声部（v1 左 / v2 右）
+    assignDuetAgents(finalLines, duetSingerOf);
+
     cleanLyricBlankLines(finalLines);
     return EnhancedLrc(finalLines.cast<EnhancedLrcLine>(), source);
   }
@@ -1659,6 +1772,7 @@ class Lrc extends Lyric {
       break;
     }
     final offsetMs = offsetInMilliseconds ?? 0;
+    final lengthMs = _parseSongLengthMs(lrcLines);
 
     final timeTagRe = RegExp(r'\[(\d{1,2}):(\d{2}(?:\.\d{1,3})?)\]');
     final wordTagRe = RegExp(r'<(\d+:\d+\.\d+|\d+)>([^<]*)');
@@ -1675,6 +1789,18 @@ class Lrc extends Lyric {
       final rawMs = int.tryParse(timeStr);
       if (rawMs == null) return null;
       return max(rawMs - offsetMs, 0);
+    }
+
+    int? parseRawTimeTag(String timeStr) {
+      if (timeStr.contains(':')) {
+        final p = timeStr.split(':');
+        if (p.length != 2) return null;
+        final wm = int.tryParse(p[0]);
+        final ws = double.tryParse(p[1]);
+        if (wm == null || ws == null) return null;
+        return ((wm * 60 + ws) * 1000).round();
+      }
+      return int.tryParse(timeStr);
     }
 
     // 预计算整首歌的近似总时长，用于把元数据过滤限制在首尾附近。
@@ -1767,20 +1893,47 @@ class Lrc extends Lyric {
         continue;
       }
 
+      // 多时间戳行：逐词时间按相对或绝对规则平移到每个时间戳
+      final firstTimeMatch = timeMatches.first;
+      final firstMinute = int.tryParse(firstTimeMatch.group(1) ?? '');
+      final firstSec = double.tryParse(firstTimeMatch.group(2) ?? '');
+      final firstTimeRawMs = (firstMinute != null && firstSec != null)
+          ? ((firstMinute * 60 + firstSec) * 1000).round()
+          : null;
+      final firstWordMatch = wordTagRe.firstMatch(contentRaw);
+      final firstWordRawMs = firstWordMatch == null
+          ? null
+          : parseRawTimeTag(firstWordMatch.group(1) ?? '');
+      final isRelative = firstTimeRawMs != null &&
+          firstWordRawMs != null &&
+          firstWordRawMs < firstTimeRawMs;
+
       for (final m in timeMatches) {
         final minute = int.tryParse(m.group(1) ?? '');
         final sec = double.tryParse(m.group(2) ?? '');
         if (minute == null || sec == null) continue;
-        final lineStartMs = max(
-          ((minute * 60 + sec) * 1000).round() - offsetMs,
-          0,
-        );
+        final rawLineMs = ((minute * 60 + sec) * 1000).round();
+        final lineStartMs = max(rawLineMs - offsetMs, 0);
 
         // 检查该时间戳是否已被元数据过滤
         if (filteredMetadataMs.contains(lineStartMs)) continue;
 
+        var content = contentRaw;
+        if (firstTimeRawMs != null && firstWordRawMs != null) {
+          final shiftMs = isRelative
+              ? rawLineMs
+              : max(rawLineMs - firstTimeRawMs, 0);
+          if (shiftMs != 0) {
+            content = content.replaceAllMapped(wordTagRe, (match) {
+              final rawMs = parseRawTimeTag(match.group(1) ?? '');
+              if (rawMs == null) return match.group(0)!;
+              return '<${rawMs + shiftMs}>${match.group(2) ?? ''}';
+            });
+          }
+        }
+
         rawLines.add(
-          _EnhancedLrcRawLine(Duration(milliseconds: lineStartMs), contentRaw),
+          _EnhancedLrcRawLine(Duration(milliseconds: lineStartMs), content),
         );
       }
     }
@@ -1862,12 +2015,14 @@ class Lrc extends Lyric {
     for (final entry in exactGroups.entries) {
       if (entry.value.any(hasTimedContent)) {
         Duration? alignedStart;
-        var nearestDifferenceMs = 50;
+        // 伴生行时间戳容差 ≤150ms（与原文配对时允许前后偏差）
+        var nearestDifferenceMs = 151;
         for (final groupedEntry in groupedMap.entries) {
           final differenceMs =
               (entry.key.inMilliseconds - groupedEntry.key.inMilliseconds)
                   .abs();
-          if (differenceMs < nearestDifferenceMs &&
+          if (differenceMs <= 150 &&
+              differenceMs < nearestDifferenceMs &&
               hasAlignedTimedRange(groupedEntry.value, entry.value)) {
             alignedStart = groupedEntry.key;
             nearestDifferenceMs = differenceMs;
@@ -1883,11 +2038,11 @@ class Lrc extends Lyric {
     for (final entry in exactGroups.entries) {
       if (entry.value.any(hasTimedContent)) continue;
       Duration? nearestStart;
-      var nearestDifferenceMs = 50;
+      var nearestDifferenceMs = 151;
       for (final start in groupedMap.keys) {
         final differenceMs = (entry.key.inMilliseconds - start.inMilliseconds)
             .abs();
-        if (differenceMs < nearestDifferenceMs) {
+        if (differenceMs <= 150 && differenceMs < nearestDifferenceMs) {
           nearestStart = start;
           nearestDifferenceMs = differenceMs;
         }
@@ -2061,6 +2216,7 @@ class Lrc extends Lyric {
     }
 
     final parsedLines = <EnhancedLrcLine>[];
+    final duetSingerByLine = <EnhancedLrcLine, String>{};
     final explicitLineEndMsByStart = <Duration, int>{};
     Duration? firstLyricLineStart;
     Duration? firstLyricWordStart;
@@ -2071,6 +2227,9 @@ class Lrc extends Lyric {
 
       // Identify primary (one with most word tags, ignoring inline translations)
       // Also separate romanization lines from translation lines
+      // 对唱：提取歌手标签（"歌手N："），主文本去掉前缀
+      String? duetLabel;
+      String? duetSinger;
       String primaryText = contents.first;
       final translations = <String>[];
       String? romanText;
@@ -2210,7 +2369,20 @@ class Lrc extends Lyric {
       final primaryParts = separator == null
           ? <String>[primaryRaw]
           : primaryRaw.split(separator);
-      primaryText = primaryParts.first;
+      // 对唱：主文本带歌手前缀（"歌手1：xxx"）时拆出歌手名，正文去掉前缀
+      final duetSplit = splitDuetLabel(primaryParts.first);
+      if (duetSplit != null) {
+        duetSinger = duetSplit.singer;
+        if (duetSplit.rest.trim().isEmpty) {
+          // 歌手独占行：整行就是歌手名，保留原样显示
+          primaryText = primaryParts.first;
+        } else {
+          duetLabel = '${duetSplit.singer}：';
+          primaryText = duetSplit.rest;
+        }
+      } else {
+        primaryText = primaryParts.first;
+      }
       if (primaryParts.length > 1) {
         translations.add(primaryParts.sublist(1).join(separator ?? '').trim());
       }
@@ -2335,22 +2507,25 @@ class Lrc extends Lyric {
         continue;
       }
 
-      final enhancedLine = EnhancedLrcLine(
+      final parsedLine = EnhancedLrcLine(
         start,
         Duration.zero,
         words,
         translationText?.isEmpty == true ? null : translationText,
         romanText?.isEmpty == true ? null : romanText,
+        null,
+        duetLabel,
       );
-      if (enhancedLine.romanLyric != null) {
-        enhancedLine.romanWords = mapRomanWords(
-          romanText: enhancedLine.romanLyric!,
-          words: enhancedLine.words,
-          lineStart: enhancedLine.start,
-          lineLength: enhancedLine.length,
+      if (parsedLine.romanLyric != null) {
+        parsedLine.romanWords = mapRomanWords(
+          romanText: parsedLine.romanLyric!,
+          words: parsedLine.words,
+          lineStart: parsedLine.start,
+          lineLength: parsedLine.length,
         );
       }
-      parsedLines.add(enhancedLine);
+      parsedLines.add(parsedLine);
+      if (duetSinger != null) duetSingerByLine[parsedLine] = duetSinger;
 
       Duration? meaningfulWordStart;
       for (final word in words) {
@@ -2403,9 +2578,25 @@ class Lrc extends Lyric {
       final nextStart = i < parsedLines.length - 1
           ? parsedLines[i + 1].start
           : null;
-      final lineLen = nextStart == null
-          ? const Duration(seconds: 5)
-          : (nextStart - line.start);
+      final explicitLineEndMs = explicitLineEndMsByStart[line.start];
+      final explicitLineEnd = explicitLineEndMs == null
+          ? null
+          : Duration(milliseconds: explicitLineEndMs);
+      final hasExplicitLineEnd =
+          explicitLineEnd != null && explicitLineEnd > line.start;
+      final Duration lineEnd;
+      if (nextStart != null) {
+        lineEnd = hasExplicitLineEnd && explicitLineEnd < nextStart
+            ? explicitLineEnd
+            : nextStart;
+      } else if (hasExplicitLineEnd) {
+        lineEnd = explicitLineEnd;
+      } else if (lengthMs != null && lengthMs > line.start.inMilliseconds) {
+        lineEnd = Duration(milliseconds: lengthMs);
+      } else {
+        lineEnd = line.start + const Duration(seconds: 5);
+      }
+      final lineLen = lineEnd - line.start;
       line.length = lineLen.isNegative ? Duration.zero : lineLen;
 
       if (line.words.isEmpty) continue;
@@ -2414,15 +2605,19 @@ class Lrc extends Lyric {
         final curr = words[j];
         final nextWordStart = j < words.length - 1 ? words[j + 1].start : null;
 
-        final explicitLineEndMs = explicitLineEndMsByStart[line.start];
-        final explicitLineEnd = explicitLineEndMs == null
-            ? null
-            : Duration(milliseconds: explicitLineEndMs);
-        final end =
-            nextWordStart ??
-            (explicitLineEnd != null && explicitLineEnd > curr.start
-                ? explicitLineEnd
-                : curr.start + const Duration(milliseconds: 500));
+        Duration end;
+        if (nextWordStart != null) {
+          end = nextWordStart;
+        } else if (hasExplicitLineEnd) {
+          // 行尾空 <time> 指定本行结束，已按下一行起点夹住
+          end = lineEnd;
+        } else if (nextStart == null && lineEnd > curr.start) {
+          // 末行无显式行尾：取 [length:] 或默认行尾
+          end = lineEnd;
+        } else {
+          end = curr.start + const Duration(milliseconds: 500);
+        }
+        if (end > lineEnd && lineEnd > curr.start) end = lineEnd;
 
         final d = end - curr.start;
         curr.length = d.isNegative
@@ -2497,6 +2692,14 @@ class Lrc extends Lyric {
       }
     }
 
+    // 对唱：按歌手标签分左右声部（v1 左 / v2 右），渲染层按 agent 对齐
+    if (duetSingerByLine.isNotEmpty) {
+      assignDuetAgents(
+        finalLines,
+        (line) => duetSingerByLine[line] ?? duetSingerOf(line),
+      );
+    }
+
     cleanLyricBlankLines(finalLines);
     return EnhancedLrc(finalLines.cast<EnhancedLrcLine>(), source);
   }
@@ -2524,27 +2727,46 @@ class Lrc extends Lyric {
     Audio belongTo, {
     String? separator = '┃',
   }) async {
-    final raw = await getLyricFromPath(path: belongTo.path);
+    final candidates =
+        (await rust_tag_reader.getLyricCandidatesFromPath(
+          path: belongTo.path,
+        )).where((text) => text.trim().isNotEmpty).toList(growable: false);
+    final firstRaw = candidates.isEmpty ? null : candidates.first;
     log.lyric.debug(
       'lyric.candidate',
-      'lrc: fromAudioPath raw=${raw?.substring(0, raw.length > 80 ? 80 : raw.length)}',
+      'lrc: fromAudioPath candidates=${candidates.length} raw=${firstRaw?.substring(0, firstRaw.length > 80 ? 80 : firstRaw.length)}',
     );
-    if (raw == null || raw.isEmpty) {
+    if (candidates.isEmpty) {
       log.lyric.debug(
         'lyric.candidate',
         'lrc: fromAudioPath -> null (no lyric)',
       );
       return null;
     }
-    final parsed = Lrc.fromLrcTextAuto(
-      raw,
-      LyricFormat.local,
-      separator: separator,
-    );
+    for (final raw in candidates) {
+      if (raw.isEmpty) continue;
+      Lyric? parsed;
+      try {
+        parsed = Lrc.fromLrcTextAuto(
+          raw,
+          LyricFormat.local,
+          separator: separator,
+        );
+      } catch (_) {
+        parsed = null;
+      }
+      if (parsed != null && parsed.lines.isNotEmpty) {
+        log.lyric.debug(
+          'lyric.candidate',
+          'lrc: fromAudioPath parsed=${parsed.lines.length} lines',
+        );
+        return parsed;
+      }
+    }
     log.lyric.debug(
       'lyric.candidate',
-      'lrc: fromAudioPath parsed=${parsed?.lines.length} lines',
+      'lrc: fromAudioPath -> null (all candidates unusable)',
     );
-    return parsed;
+    return null;
   }
 }

@@ -23,7 +23,7 @@ class Lyric {
   int get uniqueAgentCount {
     final agents = <String>{};
     for (final line in lines) {
-      if (line is SyncLyricLine && (line.agent?.isNotEmpty == true)) {
+      if (line.agent?.isNotEmpty == true) {
         agents.add(line.agent!);
       }
     }
@@ -36,13 +36,15 @@ class LyricLine {
   Duration length;
   String? translation;
   String? romanLyric;
+  String? secondary; // 对唱：歌手标签（如 "歌手1："）
+  String? agent; // 对唱声部：v1 左 / v2 右
   List<SyncLyricWord>? romanWords;
   bool isMetadata = false;
 
   /// 罗马音由本地转写生成，仅用于显示，不写回歌词文件。
   bool autoRomanized;
 
-  LyricLine(this.start, this.length, [this.translation])
+  LyricLine(this.start, this.length, [this.translation, this.secondary])
     : romanLyric = null,
       romanWords = null,
       autoRomanized = false;
@@ -68,7 +70,6 @@ class BackgroundVocal {
 
 class SyncLyricLine extends LyricLine {
   final List<SyncLyricWord> words;
-  String? agent;
   String? bgText;
   List<SyncLyricWord> bgWords = [];
   String? bgTranslation;
@@ -83,6 +84,7 @@ class SyncLyricLine extends LyricLine {
     super.translation,
     String? romanLyric,
     List<SyncLyricWord>? romanWords,
+    super.secondary,
   ]) {
     this.romanLyric = romanLyric;
     this.romanWords = romanWords;
@@ -160,5 +162,6 @@ class UnsyncLyricLine extends LyricLine {
     this.content, {
     Duration length = Duration.zero,
     String? translation,
-  }) : super(start, length, translation);
+    String? secondary,
+  }) : super(start, length, translation, secondary);
 }

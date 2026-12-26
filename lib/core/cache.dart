@@ -7,6 +7,7 @@ import 'dart:ui' as ui;
 
 import 'package:pure_music/core/color_extraction.dart';
 import 'package:pure_music/core/cover_disk_cache.dart';
+import 'package:pure_music/core/cover_tone.dart';
 import 'package:pure_music/core/database.dart';
 import 'package:pure_music/core/perf_probe.dart';
 import 'package:pure_music/core/utils.dart';
@@ -1620,9 +1621,17 @@ class CoverImageCache {
         );
       }
       if (generation == _generation && result.$2.isNotEmpty) {
-        colors.cachePaletteForPath(path, [
-          for (final argb in result.$2) Color(argb),
-        ], modified: modified);
+        final tone = result.$1 == null
+            ? null
+            : await extractCoverToneMetrics(result.$1!);
+        if (generation == _generation) {
+          colors.cachePaletteForPath(
+            path,
+            [for (final argb in result.$2) Color(argb)],
+            modified: modified,
+            tone: tone,
+          );
+        }
       }
     } catch (error, trace) {
       log.app.debug(
