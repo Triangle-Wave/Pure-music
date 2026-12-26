@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
+import 'dart:ui' show Color;
 
 /// 从封面字节计算整张平均明度与顶部线性光亮度。
 Future<CoverToneMetrics?> extractCoverToneMetrics(Uint8List bytes) async {
