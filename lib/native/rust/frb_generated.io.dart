@@ -12,6 +12,7 @@ import 'api/logger.dart';
 import 'api/lyric_romanizer.dart';
 import 'api/ne.dart';
 import 'api/network_proxy.dart';
+import 'api/qq.dart';
 import 'api/sacd.dart';
 import 'api/smart_sort.dart';
 import 'api/smart_transition.dart';
