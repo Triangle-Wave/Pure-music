@@ -190,12 +190,20 @@ class Vtt extends Lyric {
 
 class VttLine extends SyncLyricLine {
   VttLine(
-    super.start,
-    super.length,
-    super.words, [
-    super.translation,
-    super.romanLyric,
+    Duration start,
+    Duration length,
+    List<SyncLyricWord> words, [
+    String? translation,
+    String? romanLyric,
     List<SyncLyricWord>? romanWords,
-    super.secondary,
-  ]);
+    String? secondary,
+  ]) : super(
+         start,
+         length,
+         words,
+         translation,
+         romanLyric,
+         romanWords,
+         secondary,
+       );
 }

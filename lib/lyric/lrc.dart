@@ -73,14 +73,22 @@ class EnhancedLrc extends Lyric {
 
 class EnhancedLrcLine extends SyncLyricLine {
   EnhancedLrcLine(
-    super.start,
-    super.length,
-    super.words, [
-    super.translation,
-    super.romanLyric,
+    Duration start,
+    Duration length,
+    List<SyncLyricWord> words, [
+    String? translation,
+    String? romanLyric,
     List<SyncLyricWord>? romanWords,
-    super.secondary,
-  ]);
+    String? secondary,
+  ]) : super(
+         start,
+         length,
+         words,
+         translation,
+         romanLyric,
+         romanWords,
+         secondary,
+       );
 }
 
 class _EnhancedLrcRawLine {

@@ -325,7 +325,8 @@ class _StatsPageState extends State<StatsPage> {
       borderRadius: AppRadius.smCircular,
       child: InkWell(
         borderRadius: AppRadius.smCircular,
-        onTap: () => context.push(app_paths.STATS_YEAR_REPORT_PAGE),
+        onTap: () =>
+            pushDetailPage(context, app_paths.STATS_YEAR_REPORT_PAGE),
         child: Ink(
           padding: const EdgeInsets.symmetric(
             horizontal: Spacing.md,
