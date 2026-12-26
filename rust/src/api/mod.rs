@@ -11,6 +11,7 @@ pub mod logger;
 pub mod lyric_romanizer;
 pub mod ne;
 pub mod network_proxy;
+pub mod qq;
 pub mod sacd;
 pub mod smart_sort;
 pub mod smart_transition;

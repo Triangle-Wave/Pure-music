@@ -351,12 +351,16 @@ class AppSettings {
   bool desktopFollowWindow = true;
   bool desktopAutoHideSongInfo = false;
   bool desktopShowNextSongPreview = false;
+  bool desktopDuetMode = false; // 对唱模式：解析歌手标签并分角色显示
   bool desktopHideOnPause = false;
   bool desktopHoverHide = false;
   bool desktopHoverUnlock = true;
   bool desktopFullscreenHide = false;
   double desktopLineGap = 4.0;
   bool desktopEnableStroke = true;
+
+  /// 桌面歌词描边颜色（ARGB），默认半透明黑。
+  int desktopStrokeColor = 0xD9000000;
   bool desktopEnablePinTop = true;
   bool desktopUseVerticalDisplayMode = false;
   bool desktopShowDoubleLine = false;
@@ -376,6 +380,11 @@ class AppSettings {
   bool desktopIconFollowThemeColor = true;
   DesktopLyricBrightnessMode desktopLyricBrightnessMode =
       DesktopLyricBrightnessMode.follow;
+  /// 上次退出时桌面歌词的开关状态，只记录用户意图，启动时是否沿用由
+  /// [desktopLyricRestoreOnLaunch] 决定。
+  bool desktopLyricEnabled = false;
+  /// 启动时按上次状态恢复桌面歌词，默认关闭。
+  bool desktopLyricRestoreOnLaunch = false;
   ZhConversionMode zhConversionMode = ZhConversionMode.none;
   int promptWriteLyricToTagDelay = 15;
   LyricWriteMode lyricWriteMode = LyricWriteMode.ask;
@@ -513,6 +522,14 @@ class AppSettings {
   static final AppSettings _instance = AppSettings._();
 
   static AppSettings get instance => _instance;
+
+  static String? _startupNotice;
+
+  static String? takeStartupNotice() {
+    final notice = _startupNotice;
+    _startupNotice = null;
+    return notice;
+  }
 
   static ThemeMode getWindowsThemeMode() {
     final systemTheme = SystemTheme.getSystemTheme();
@@ -1182,6 +1199,13 @@ class AppSettings {
         defaultValue: false,
       );
     }
+    final ddm = settingsMap['DesktopDuetMode'];
+    if (ddm != null) {
+      _instance.desktopDuetMode = normalizedBoolSetting(
+        ddm,
+        defaultValue: false,
+      );
+    }
   }
 
   static void _readDesktopLyricBehaviorSettings(
@@ -1235,11 +1259,32 @@ class AppSettings {
       );
     }
 
+    final dsc = settingsMap['DesktopStrokeColor'];
+    if (dsc is int) {
+      _instance.desktopStrokeColor = dsc.toUnsigned(32);
+    }
+
     final dept = settingsMap['DesktopEnablePinTop'];
     if (dept != null) {
       _instance.desktopEnablePinTop = normalizedBoolSetting(
         dept,
         defaultValue: true,
+      );
+    }
+
+    final dle = settingsMap['DesktopLyricEnabled'];
+    if (dle != null) {
+      _instance.desktopLyricEnabled = normalizedBoolSetting(
+        dle,
+        defaultValue: false,
+      );
+    }
+
+    final dler = settingsMap['DesktopLyricRestoreOnLaunch'];
+    if (dler != null) {
+      _instance.desktopLyricRestoreOnLaunch = normalizedBoolSetting(
+        dler,
+        defaultValue: false,
       );
     }
   }
@@ -1461,15 +1506,35 @@ class AppSettings {
   }
 
   static Future<void> readFromJson() async {
+    String? settingsPath;
     try {
       final dir = await getSettingsDir();
-      final settingsPath = path.join(dir.path, 'settings.json');
+      settingsPath = path.join(dir.path, 'settings.json');
 
       final settingsStr = File(settingsPath).readAsStringSync();
       Map<String, dynamic> settingsMap = json.decode(settingsStr);
       await _readFromSettingsMap(settingsMap);
     } catch (err, trace) {
       log.settings.error('legacy', err.toString(), stackTrace: trace);
+      var backedUp = false;
+      if (settingsPath != null) {
+        try {
+          final source = File(settingsPath);
+          if (await source.exists()) {
+            await source.copy('$settingsPath.bak');
+            backedUp = true;
+          }
+        } catch (backupErr, backupTrace) {
+          log.settings.error(
+            'legacy',
+            'settings.json backup failed: $backupErr',
+            stackTrace: backupTrace,
+          );
+        }
+      }
+      _startupNotice = backedUp
+          ? '设置读取失败，已恢复默认设置；原文件已备份为 settings.json.bak'
+          : '设置读取失败，已恢复默认设置；原文件备份失败，详情见日志';
     }
   }
 
@@ -1527,6 +1592,8 @@ class AppSettings {
   };
 
   Map<String, Object?> _desktopLyricSettingsMap() => {
+    'DesktopLyricEnabled': desktopLyricEnabled,
+    'DesktopLyricRestoreOnLaunch': desktopLyricRestoreOnLaunch,
     'ShowDesktopLyricRoman': showDesktopLyricRoman,
     'DesktopLyricRomanPosition': desktopLyricRomanPosition,
     'DesktopShowTranslation': desktopShowTranslation,
@@ -1535,11 +1602,13 @@ class AppSettings {
     'DesktopFollowWindow': desktopFollowWindow,
     'DesktopAutoHideSongInfo': desktopAutoHideSongInfo,
     'DesktopShowNextSongPreview': desktopShowNextSongPreview,
+    'DesktopDuetMode': desktopDuetMode,
     'DesktopHideOnPause': desktopHideOnPause,
     'DesktopHoverHide': desktopHoverHide,
     'DesktopHoverUnlock': desktopHoverUnlock,
     'DesktopFullscreenHide': desktopFullscreenHide,
     'DesktopEnableStroke': desktopEnableStroke,
+    'DesktopStrokeColor': desktopStrokeColor,
     'DesktopEnablePinTop': desktopEnablePinTop,
     'DesktopUseVerticalDisplayMode': desktopUseVerticalDisplayMode,
     'DesktopShowDoubleLine': desktopShowDoubleLine,

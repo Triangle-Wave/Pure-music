@@ -77,6 +77,7 @@ class LyricsLineWidget extends StatefulWidget {
     this.lineOffsetY = 0.0,
     this.lineOffsetProgressListenable,
     this.staggerDelay = Duration.zero,
+    this.lineGapSeconds = 0.0,
     this.jumpTriggerId = 0,
     this.jumpDeltaY = 0.0,
     this.isUserScrolling = false,
@@ -105,6 +106,7 @@ class LyricsLineWidget extends StatefulWidget {
   final double lineOffsetY;
   final ValueListenable<double>? lineOffsetProgressListenable;
   final Duration staggerDelay;
+  final double lineGapSeconds;
   final int jumpTriggerId;
   final double jumpDeltaY;
   final bool isUserScrolling;
@@ -115,7 +117,7 @@ class LyricsLineWidget extends StatefulWidget {
   final VoidCallback? onTap;
   final ValueChanged<double>? onSeekCollapseHeightDelta;
 
-  /// 保留给内存监控调用；歌词模糊已改为 painter 内绘制。
+  /// 保留给内存监控调用；歌词模糊在 painter 内绘制。
   static void clearBlurFilterCache() {}
 
   @override
@@ -420,8 +422,9 @@ class _LyricsLineWidgetState extends State<LyricsLineWidget>
   }
 
   SpringSimulation _lineSpring(double from, double to) {
+    final spring = lyricSpringForGap(widget.lineGapSeconds);
     return SpringSimulation(
-      lyricLineSwitchSpring,
+      spring,
       from,
       to,
       0,
@@ -1102,8 +1105,8 @@ class _LyricsLineWidgetState extends State<LyricsLineWidget>
     }
 
     final effectiveTextAlign =
-        renderConfig.hasMultipleAgents && widget.line is SyncLyricLine
-        ? switch ((widget.line as SyncLyricLine).agent) {
+        renderConfig.hasMultipleAgents
+        ? switch (widget.line.agent) {
             'v2' => LyricTextAlign.right,
             'v1' => LyricTextAlign.left,
             _ => renderConfig.textAlign,
@@ -1192,9 +1195,7 @@ class _LyricsLineWidgetState extends State<LyricsLineWidget>
       LyricsLinePainter.clearPool();
     }
     final lineWidth = widget.lineWidth;
-    final agent = widget.line is SyncLyricLine
-        ? (widget.line as SyncLyricLine).agent
-        : null;
+    final agent = widget.line.agent;
     final useMaterialYouColor = AppSettings.instance.useMaterialYouForLyrics;
     final currentTimeListenable =
         widget.positionListenable ??
@@ -1370,6 +1371,7 @@ class _LyricsLineWidgetState extends State<LyricsLineWidget>
       generation: widget.jumpTriggerId,
       shiftY: widget.jumpDeltaY,
       delay: widget.staggerDelay,
+      gapSeconds: widget.lineGapSeconds,
       child: inner,
     );
 

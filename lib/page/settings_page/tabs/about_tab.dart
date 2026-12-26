@@ -39,6 +39,8 @@ class AboutTabContent extends StatelessWidget {
         const _AboutDownloadRouteItem(),
         const SizedBox(height: 16.0),
         const _AboutAutoUpdateItem(),
+        const SizedBox(height: 16.0),
+        const _AboutDownloadProxyItem(),
         const SizedBox(height: 24.0),
         const SettingsSectionHeader('相关链接'),
         const SizedBox(height: 4.0),
@@ -542,6 +544,76 @@ class _AboutAutoUpdateItemState extends State<_AboutAutoUpdateItem> {
           setState(() => AppPreference.instance.autoCheckUpdate = value);
           await AppPreference.instance.save();
         },
+      ),
+    );
+  }
+}
+
+class _AboutDownloadProxyItem extends StatefulWidget {
+  const _AboutDownloadProxyItem();
+
+  @override
+  State<_AboutDownloadProxyItem> createState() => _AboutDownloadProxyItemState();
+}
+
+class _AboutDownloadProxyItemState extends State<_AboutDownloadProxyItem> {
+  late TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: AppPreference.instance.downloadProxy ?? '');
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SettingsTile(
+      description: '下载代理',
+      subtitle: _controller.text.isEmpty ? '自动检测' : _controller.text,
+      action: TextButton(
+        onPressed: () async {
+          final proxy = await showDialog<String>(
+            context: context,
+            builder: (ctx) {
+              final c = TextEditingController(text: _controller.text);
+              return AlertDialog(
+                title: const Text('下载代理'),
+                content: TextField(
+                  controller: c,
+                  decoration: const InputDecoration(
+                    labelText: '代理地址',
+                    hintText: '如 127.0.0.1:7890，留空自动检测',
+                  ),
+                  autofocus: true,
+                  onSubmitted: (value) => Navigator.pop(ctx, value.trim()),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    child: const Text('取消'),
+                  ),
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx, c.text.trim()),
+                    child: const Text('确定'),
+                  ),
+                ],
+              );
+            },
+          );
+          if (proxy != null) {
+            _controller.text = proxy;
+            AppPreference.instance.downloadProxy = proxy.isEmpty ? null : proxy;
+            await AppPreference.instance.save();
+            if (mounted) setState(() {});
+          }
+        },
+        child: const Text('保存'),
       ),
     );
   }

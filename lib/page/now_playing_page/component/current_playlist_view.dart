@@ -535,7 +535,6 @@ class _PlaylistViewItem extends StatelessWidget {
                     child: _titles(scheme, isNowPlaying: isNowPlaying),
                   ),
                   const SizedBox(width: 8),
-                  // 移除按钮
                   IconButton(
                     tooltip: '从队列移除',
                     icon: Icon(

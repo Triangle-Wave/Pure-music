@@ -26,7 +26,11 @@ import 'package:pure_music/page/now_playing_page/component/lyrics_line_painter.d
 import 'package:pure_music/page/now_playing_page/component/lyric_viewport_strategy.dart';
 import 'package:pure_music/page/now_playing_page/component/value_transition.dart';
 import 'package:pure_music/play_service/lyric_service.dart'
-    show lyricHighlightDeadlineMsForLine, lyricWordPreSwitchMs;
+    show
+        lyricHighlightCatchUpDurationMs,
+        lyricHighlightDeadlineMsForLine,
+        lyricHighlightFinishLeadMs,
+        lyricWordPreSwitchMs;
 import 'package:pure_music/play_service/play_service.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -35,7 +39,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:provider/provider.dart';
 import 'package:pure_music/core/perf_probe.dart';
 
-const _opacityBase = 0.88;
+const _opacityBase = 0.72;
 const _opacityMinClamp = 0.30;
 const _opacityMaxClamp = 0.90;
 const _staggerMaxMs = 600;
@@ -685,6 +689,7 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
   late final ValueNotifier<double> _sharedLyricPositionMs;
   Timer? _sharedLyricPositionTimer;
   Ticker? _sharedLyricPositionTicker;
+  Timer? _sharedLyricWakeTimer;
   Duration? _sharedLyricLastPaint;
   final Stopwatch _sharedLyricClock = Stopwatch();
   Duration _sharedLyricLastTick = Duration.zero;
@@ -737,7 +742,6 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
   final Map<int, int> _backgroundExitStartedMs = {};
   final Stopwatch _backgroundExitClock = Stopwatch();
   late final AnimationController _backgroundVocalExitController;
-  int _backgroundVocalExitGeneration = 0;
   int _pendingScrollRetries = 0;
   static const int _maxPendingScrollRetries = 90;
   LyricViewportRange _viewportRange = const LyricViewportRange(
@@ -760,6 +764,9 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
 
   Lyric? _highlightDeadlineLyric;
   final Map<int, double?> _highlightDeadlineCache = {};
+
+  Lyric? _effectTimingLyric;
+  final Map<int, _LineEffectTiming> _effectTimingCache = {};
 
   GlobalKey _keyForLine(int index) {
     // 切句时不能把已建行的 key 拿掉，否则上面的行会拆掉重建，整列先往下跳。
@@ -861,10 +868,19 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
       return;
     }
     if (_lyricVsyncExperiment) {
-      if (_sharedLyricPositionTicker != null) return;
-      _sharedLyricLastTick = Duration.zero;
-      _sharedLyricLastPaint = null;
-      _sharedLyricPositionTicker = createTicker(_onSharedLyricTick)..start();
+      _sharedLyricWakeTimer?.cancel();
+      _sharedLyricWakeTimer = null;
+      final ticker = _sharedLyricPositionTicker;
+      if (ticker == null) {
+        _sharedLyricLastTick = Duration.zero;
+        _sharedLyricLastPaint = null;
+        _sharedLyricPositionTicker = createTicker(_onSharedLyricTick)..start();
+      } else if (!ticker.isActive) {
+        // 空闲停车后重新起表；elapsed 从 0 计，上一轮的节流基准一起清掉。
+        _sharedLyricLastTick = Duration.zero;
+        _sharedLyricLastPaint = null;
+        ticker.start();
+      }
       return;
     }
     if (_sharedLyricPositionTimer != null) return;
@@ -879,6 +895,8 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
   }
 
   void _stopSharedLyricTimer() {
+    _sharedLyricWakeTimer?.cancel();
+    _sharedLyricWakeTimer = null;
     _sharedLyricPositionTimer?.cancel();
     _sharedLyricPositionTimer = null;
     _sharedLyricPositionTicker?.stop();
@@ -919,6 +937,7 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
     if (nextMs == previousMs) return;
     if (!_sharedLyricVisualNeedsFrame(nextMs) &&
         (nextMs - previousMs).abs() < 100) {
+      _parkSharedLyricTicker(nextMs);
       return;
     }
     _sharedLyricPositionMs.value = nextMs;
@@ -941,10 +960,11 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
       if (i < 0 || i >= lines.length) continue;
       final line = lines[i];
       if (line is! SyncLyricLine) continue;
+      final timing = _effectTimingFor(i, line);
       if (lyricLineEffectsNeedFrame(
-        words: [...line.words, ...line.bgWords],
+        words: timing.words,
         nowMs: nowMs,
-        lineMedianDuration: lyricMedianWordDuration(line.words),
+        lineMedianDuration: timing.medianDuration,
         enableGlow: enableGlow,
         liftActive: liftActive && i == _mainLine,
         liftPeak: liftPeak,
@@ -952,7 +972,155 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
         return true;
       }
     }
+    if (enableGlow && _inTailHighlightWindow(nowMs)) return true;
     return false;
+  }
+
+  _LineEffectTiming _effectTimingFor(int index, SyncLyricLine line) {
+    if (!identical(_effectTimingLyric, widget.lyric)) {
+      _effectTimingLyric = widget.lyric;
+      _effectTimingCache.clear();
+    }
+    final cached = _effectTimingCache[index];
+    if (cached != null && identical(cached.line, line)) return cached;
+    final timing = _LineEffectTiming(
+      line,
+      [...line.words, ...line.bgWords],
+      lyricMedianWordDuration(line.words),
+    );
+    _effectTimingCache[index] = timing;
+    return timing;
+  }
+
+  /// 最后一段高亮在下一行切换前补齐，并留 200ms 发光淡出。
+  bool _inTailHighlightWindow(double nowMs) {
+    final windowStart = _tailHighlightWindowStartMs();
+    if (windowStart == null) return false;
+    return nowMs >= windowStart &&
+        nowMs <=
+            windowStart +
+                lyricHighlightCatchUpDurationMs +
+                lyricHighlightFinishLeadMs +
+                lyricGlowHoldFadeMs;
+  }
+
+  /// 行尾补齐只在最后一个词压到下一行切换点时才发生，画家也是这么判的。
+  double? _tailHighlightWindowStartMs() {
+    final deadline = _highlightDeadlineForLine(_mainLine);
+    if (deadline == null) return null;
+    final lines = widget.lyric.lines;
+    if (_mainLine < 0 || _mainLine >= lines.length) return null;
+    final line = lines[_mainLine];
+    if (line is! SyncLyricLine || line.words.isEmpty) return null;
+    final last = line.words.last;
+    final lastEnd =
+        (last.start.inMilliseconds + last.length.inMilliseconds).toDouble();
+    if (lastEnd < deadline - lyricHighlightFinishLeadMs) return null;
+    return deadline - lyricHighlightCatchUpDurationMs;
+  }
+
+  /// 没有词在唱、也没有收尾动画时把 vsync 表停掉：停表就不再向引擎要帧，
+  /// 间奏和句间空白只按其他定时器的低频节奏出帧。
+  void _parkSharedLyricTicker(double nowMs) {
+    if (!_lyricVsyncExperiment) return;
+    final ticker = _sharedLyricPositionTicker;
+    if (ticker == null || !ticker.isActive) return;
+    ticker.stop();
+    _sharedLyricLastTick = Duration.zero;
+    _sharedLyricLastPaint = null;
+    _scheduleSharedLyricWake(nowMs);
+  }
+
+  /// 定时器只做复查，不出帧；最近的下一个动画点更早时按它精确唤醒，
+  /// 其余情况 250ms 兜底复查一次，避免漏事件把逐字高亮冻住。
+  void _scheduleSharedLyricWake(double nowMs) {
+    _sharedLyricWakeTimer?.cancel();
+    _sharedLyricWakeTimer = null;
+    final rate = playbackService.rate.value;
+    final safeRate = rate <= 0 ? 1.0 : rate;
+    var delayMs = 250.0;
+    final nextMs = _nextSharedLyricFrameMs(nowMs);
+    if (nextMs != null) {
+      final eventDelay = (nextMs - nowMs) / safeRate - 4.0;
+      if (eventDelay < delayMs) delayMs = eventDelay;
+    }
+    _sharedLyricWakeTimer = Timer(
+      Duration(milliseconds: delayMs.clamp(1.0, 250.0).round()),
+      _onSharedLyricWake,
+    );
+  }
+
+  void _onSharedLyricWake() {
+    _sharedLyricWakeTimer = null;
+    if (_disposed || !mounted || !_windowTickersEnabled) return;
+    if (playbackService.playerState != PlayerState.playing) return;
+    final nativeMs = lyricTimelineMsDouble(playbackService.position);
+    if (!_sharedLyricVisualNeedsFrame(nativeMs)) {
+      _scheduleSharedLyricWake(nativeMs);
+      return;
+    }
+    if ((nativeMs - _sharedLyricPositionMs.value).abs() > 0.5) {
+      _sharedLyricPositionMs.value = nativeMs;
+    }
+    _sharedLyricLastTick = Duration.zero;
+    _sharedLyricLastPaint = null;
+    final ticker = _sharedLyricPositionTicker;
+    if (ticker == null) {
+      _syncSharedLyricTicker();
+    } else if (!ticker.isActive) {
+      ticker.start();
+    }
+  }
+
+  /// 停车后下一次需要出帧的播放位置；没有可预期的动画点就返回 null。
+  double? _nextSharedLyricFrameMs(double nowMs) {
+    final lines = widget.lyric.lines;
+    final indices = <int>{
+      _mainLine,
+      ..._mainActiveLyricLines,
+      ..._backgroundActiveLyricLines,
+    };
+    final config =
+        _lyricViewController?.renderConfig ??
+        LyricViewController.instance.renderConfig;
+    final enableGlow = config.enableGlow;
+    double? next;
+    void consider(double ms) {
+      if (ms <= nowMs) return;
+      if (next == null || ms < next!) next = ms;
+    }
+
+    for (final i in indices) {
+      if (i < 0 || i >= lines.length) continue;
+      final line = lines[i];
+      if (line is! SyncLyricLine) continue;
+      final timing = _effectTimingFor(i, line);
+      for (final word in timing.words) {
+        final start = word.start.inMilliseconds.toDouble();
+        consider(start);
+        consider(start + word.length.inMilliseconds);
+      }
+      if (enableGlow) {
+        var lastEnd = 0.0;
+        for (final word in line.words) {
+          final end =
+              (word.start.inMilliseconds + word.length.inMilliseconds)
+                  .toDouble();
+          if (end > lastEnd) lastEnd = end;
+        }
+        if (lastEnd > 0) consider(lastEnd - lyricHighlightCatchUpDurationMs);
+      }
+      if (lyricLineHasBackgroundVocal(line)) {
+        final bgStart = lyricBackgroundStartMs(line);
+        consider(bgStart);
+        consider(bgStart + lyricBackgroundVocalEntryDuration.inMilliseconds);
+      }
+    }
+    if (enableGlow) {
+      final windowStart = _tailHighlightWindowStartMs();
+      if (windowStart != null) consider(windowStart);
+    }
+    return next;
   }
 
   double _restoreCachedInitialPosition() {
@@ -1330,30 +1498,49 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
       return;
     }
     if (_backgroundVocalExitController.isAnimating) return;
-    final lines = Set<int>.of(_departingBackgroundVocalLines);
-    final generation = ++_backgroundVocalExitGeneration;
+    var driveMs = 0.0;
+    for (final index in _departingBackgroundVocalLines) {
+      // 还在组里的行已经钉在 0，不用再为它出帧。
+      if (_parallelGroupLines.contains(index)) continue;
+      final remaining = _backgroundExitRemainingMs(index);
+      if (remaining > driveMs) driveMs = remaining;
+    }
+    if (driveMs <= 0) return;
     _backgroundVocalExitController.value = 0;
     _backgroundVocalExitController
         .animateTo(
           1.0,
-          duration: lyricBackgroundVocalExitDuration,
+          duration: Duration(microseconds: (driveMs * 1000).round()),
           curve: Curves.linear,
         )
         .whenCompleteOrCancel(() {
-          if (_disposed ||
-              !mounted ||
-              generation != _backgroundVocalExitGeneration ||
-              !setEquals(lines, _departingBackgroundVocalLines)) {
-            return;
-          }
+          if (_disposed || !mounted) return;
+          _updateBackgroundExitValues();
           setState(() {
             _finishDepartingBackgroundVocal();
           });
+          // 退场期间又有行进来时接着把剩余的帧推完，别停在半路。
+          _collapseDepartingBackgroundVocal();
         });
   }
 
+  double _backgroundExitElapsedMs(int index) {
+    final startMs = _backgroundExitStartedMs[index];
+    // 没有起始时间说明它入队时就已经是 0 高度，按已退完处理。
+    if (startMs == null) {
+      return lyricBackgroundVocalExitDuration.inMilliseconds.toDouble();
+    }
+    return (_backgroundExitClock.elapsedMilliseconds - startMs).toDouble();
+  }
+
+  double _backgroundExitRemainingMs(int index) {
+    final remaining =
+        lyricBackgroundVocalExitDuration.inMilliseconds -
+        _backgroundExitElapsedMs(index);
+    return remaining <= 0 ? 0 : remaining;
+  }
+
   void _discardDepartingBackgroundVocal() {
-    _backgroundVocalExitGeneration++;
     _backgroundVocalExitController.stop();
     for (final value in _backgroundExitValues.values) {
       value.dispose();
@@ -1367,20 +1554,26 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
   }
 
   void _finishDepartingBackgroundVocal() {
-    final keep = _departingBackgroundVocalLines.intersection(
-      _parallelGroupLines,
-    );
+    final keep = _departingBackgroundVocalLines
+        .where(
+          (index) =>
+              _parallelGroupLines.contains(index) ||
+              _backgroundExitRemainingMs(index) > 0,
+        )
+        .toSet();
     if (keep.isEmpty) {
       _discardDepartingBackgroundVocal();
       return;
     }
     for (final index in _backgroundExitValues.keys.toList()) {
-      if (keep.contains(index)) {
-        _backgroundExitValues[index]!.value = 0;
-        continue;
-      }
+      if (keep.contains(index)) continue;
       _backgroundExitValues.remove(index)!.dispose();
       _backgroundExitStartedMs.remove(index);
+    }
+    for (final index in keep) {
+      // 已经退完但仍留在组里的行钉在 0，否则会被重新算出满高度。
+      if (!_parallelGroupLines.contains(index)) continue;
+      _backgroundExitValues[index]?.value = 0;
     }
     _departingBackgroundVocalLines
       ..clear()
@@ -1408,7 +1601,6 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
   }
 
   void _prepareBackgroundExitValues(Set<int> next) {
-    _backgroundVocalExitGeneration++;
     _backgroundVocalExitController.stop();
     final previousNow = _backgroundExitClock.isRunning
         ? _backgroundExitClock.elapsedMilliseconds
@@ -1480,21 +1672,10 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
       return;
     }
 
-    final baseSize = config.baseFontSize;
     final weight = config.fontWeight;
     final primaryHeight = config.primaryLineHeight(weight);
-    final translationHeight = config.translationLineHeight(weight);
-    final letterSpacing = config.letterSpacing(
-      fontSize: baseSize,
-      weight: weight,
-    );
-    final discreteWeight = config.discreteFontWeight(weight);
 
     final mainSize = config.primaryFontSize(isMainLine: true);
-    final mainTransSize = lyricLayoutFontSize(
-      mainFontSize: config.translationFontSize(isMainLine: true),
-      subFontSize: config.translationFontSize(isMainLine: false),
-    );
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
 
@@ -1525,9 +1706,18 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
 
     final lineLayoutWidth = lyricLineLayoutWidth(maxWidth);
 
-    double measureSyncLine(SyncLyricLine line, bool isMain) {
-      if (line.words.isEmpty) {
-        return lyricTransitionLayoutHeight(line, isMain: isMain);
+    /// 行高只认 painter 量出来的那份：外层占位用的是它，这里再自己算一遍
+    /// （字号、间距、折行各有一套常量）迟早对不上，攒到几十行就是当前句越唱越偏。
+    double measureRenderedLine(LyricLine line, bool isMain) {
+      final transitionHeight = lyricTransitionLayoutHeight(
+        line,
+        isMain: isMain,
+      );
+      if (transitionHeight > 0) return transitionHeight;
+      if (line is SyncLyricLine) {
+        if (line.words.isEmpty) return 0.0;
+      } else if (line is LrcLine) {
+        if (line.isBlank) return 0.0;
       }
       return LyricsLinePainter(
         params: LyricPainterParams(
@@ -1549,249 +1739,6 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
         lineLayoutWidth,
         reserveBackgroundVocalHeight: lyricLineHasBackgroundVocal(line),
       );
-    }
-
-    double measureLine(LyricLine line, bool isMain) {
-      final isLineByLine =
-          line is SyncLyricLine &&
-          config.displayMode == LyricDisplayMode.lineByLine;
-      final transitionHeight = lyricTransitionLayoutHeight(
-        line,
-        isMain: isMain,
-      );
-      if (transitionHeight > 0) return transitionHeight;
-
-      if (line is SyncLyricLine && !isLineByLine) {
-        if (line.words.isEmpty) return 0.0;
-      } else if (line is LrcLine) {
-        if (line.isBlank) return 0.0;
-      }
-
-      final primarySize = mainSize;
-      final transSize = mainTransSize;
-      final contentWidth = lineLayoutWidth - 24.0;
-
-      double h = 0.0;
-
-      final double vertPad;
-      if (line is SyncLyricLine && !isLineByLine) {
-        vertPad = config.syncVerticalPadding(isMainLine: true);
-      } else {
-        vertPad = config.lrcVerticalPadding();
-      }
-
-      String text = '';
-      if (line is SyncLyricLine) {
-        text = line.content;
-      } else if (line is LrcLine) {
-        text = line.content.split('┃').first;
-      }
-
-      painter.text = TextSpan(
-        text: text,
-        style: measureTextStyle(
-          fontSize: primarySize,
-          fontVariations: [FontVariation('wght', weight.toDouble())],
-          fontWeight: discreteWeight,
-          height: primaryHeight,
-          letterSpacing: letterSpacing,
-        ),
-      );
-      painter.layout(maxWidth: contentWidth);
-      h += painter.height;
-
-      final hasTranslation = line is SyncLyricLine && !isLineByLine
-          ? line.translation != null
-          : (line is LrcLine || (line is SyncLyricLine && isLineByLine)) &&
-                line.translation != null &&
-                line.translation!.trim().isNotEmpty;
-      final hasRoman = line.romanLyric != null && line.romanLyric!.isNotEmpty;
-      final vvActiveTracks = config.normalizedLineOrder.where((t) {
-        switch (t) {
-          case LyricLineTrack.original:
-            return true;
-          case LyricLineTrack.translation:
-            return config.showTranslation && hasTranslation;
-          case LyricLineTrack.romanization:
-            return config.showRoman && hasRoman;
-        }
-      }).toList();
-      final vvPreTracks = vvActiveTracks
-          .takeWhile((t) => t != LyricLineTrack.original)
-          .toList();
-      final vvPostTracks = vvActiveTracks
-          .skipWhile((t) => t != LyricLineTrack.original)
-          .skip(1)
-          .toList();
-
-      // pre-original tracks
-      double vvPreBase = h;
-      for (final track in vvPreTracks) {
-        if (h > vvPreBase) h += 2.0;
-        if (track == LyricLineTrack.translation) {
-          final translationWeight = (weight - 50).clamp(100, 900);
-          if (line is SyncLyricLine &&
-              !isLineByLine &&
-              line.translation != null) {
-            painter.text = TextSpan(
-              text: line.translation!,
-              style: measureTextStyle(
-                fontSize: transSize,
-                fontVariations: [
-                  FontVariation('wght', translationWeight.toDouble()),
-                ],
-                fontWeight:
-                    FontWeight.values[(((translationWeight / 100).round() - 1)
-                        .clamp(0, 8))],
-                height: translationHeight,
-                letterSpacing: letterSpacing,
-              ),
-            );
-            painter.layout(maxWidth: contentWidth);
-            h += painter.height;
-          } else if (line is LrcLine) {
-            final parts = line.content.split('┃');
-            for (int i = 1; i < parts.length; i++) {
-              painter.text = TextSpan(
-                text: parts[i],
-                style: measureTextStyle(
-                  fontSize: transSize,
-                  fontVariations: [
-                    FontVariation('wght', translationWeight.toDouble()),
-                  ],
-                  fontWeight:
-                      FontWeight.values[(((translationWeight / 100).round() - 1)
-                          .clamp(0, 8))],
-                  height: translationHeight,
-                  letterSpacing: letterSpacing,
-                ),
-              );
-              painter.layout(maxWidth: contentWidth);
-              h += painter.height;
-            }
-          }
-        } else if (track == LyricLineTrack.romanization) {
-          final String? roman;
-          if (line is SyncLyricLine) {
-            roman = line.romanLyric;
-          } else if (line is LrcLine) {
-            roman = line.romanLyric;
-          } else {
-            roman = null;
-          }
-          if (roman != null && roman.isNotEmpty) {
-            final romanWeight = (weight - 150).clamp(100, 900);
-            painter.text = TextSpan(
-              text: roman,
-              style: measureTextStyle(
-                fontSize: transSize * 0.85,
-                fontVariations: [FontVariation('wght', romanWeight.toDouble())],
-                fontWeight: FontWeight
-                    .values[(((romanWeight / 100).round() - 1).clamp(0, 8))],
-                height: translationHeight,
-                letterSpacing: letterSpacing,
-              ),
-            );
-            painter.layout(maxWidth: contentWidth);
-            h += painter.height;
-          }
-        }
-      }
-
-      // post-original tracks
-      if (vvPostTracks.isNotEmpty) {
-        final gap = line is SyncLyricLine && !isLineByLine
-            ? config.syncTranslationGap(isMainLine: true)
-            : config.lrcTranslationGap(isMainLine: true, translationIndex: 0);
-        h += gap;
-        var vvPostPrev = false;
-        for (final track in vvPostTracks) {
-          if (vvPostPrev) h += 4.0;
-          vvPostPrev = true;
-          if (track == LyricLineTrack.translation) {
-            final translationWeight = (weight - 50).clamp(100, 900);
-            if (line is SyncLyricLine &&
-                !isLineByLine &&
-                line.translation != null) {
-              painter.text = TextSpan(
-                text: line.translation!,
-                style: measureTextStyle(
-                  fontSize: transSize,
-                  fontVariations: [
-                    FontVariation('wght', translationWeight.toDouble()),
-                  ],
-                  fontWeight:
-                      FontWeight.values[(((translationWeight / 100).round() - 1)
-                          .clamp(0, 8))],
-                  height: translationHeight,
-                  letterSpacing: letterSpacing,
-                ),
-              );
-              painter.layout(maxWidth: contentWidth);
-              h += painter.height;
-            } else if (line is LrcLine ||
-                (line is SyncLyricLine && isLineByLine)) {
-              final parts = line is LrcLine
-                  ? line.content.split('┃')
-                  : <String>[];
-              if (line.translation != null &&
-                  line.translation!.trim().isNotEmpty &&
-                  !parts.contains(line.translation!)) {
-                parts.add(line.translation!);
-              }
-              for (int i = 1; i < parts.length; i++) {
-                painter.text = TextSpan(
-                  text: parts[i],
-                  style: measureTextStyle(
-                    fontSize: transSize,
-                    fontVariations: [
-                      FontVariation('wght', translationWeight.toDouble()),
-                    ],
-                    fontWeight:
-                        FontWeight.values[(((translationWeight / 100).round() -
-                                1)
-                            .clamp(0, 8))],
-                    height: translationHeight,
-                    letterSpacing: letterSpacing,
-                  ),
-                );
-                painter.layout(maxWidth: contentWidth);
-                h += painter.height;
-              }
-            }
-          } else if (track == LyricLineTrack.romanization) {
-            final String? roman;
-            if (line is SyncLyricLine) {
-              roman = line.romanLyric;
-            } else if (line is LrcLine) {
-              roman = line.romanLyric;
-            } else {
-              roman = null;
-            }
-            if (roman != null && roman.isNotEmpty) {
-              final romanWeight = (weight - 150).clamp(100, 900);
-              painter.text = TextSpan(
-                text: roman,
-                style: measureTextStyle(
-                  fontSize: transSize * 0.85,
-                  fontVariations: [
-                    FontVariation('wght', romanWeight.toDouble()),
-                  ],
-                  fontWeight: FontWeight
-                      .values[(((romanWeight / 100).round() - 1).clamp(0, 8))],
-                  height: translationHeight,
-                  letterSpacing: letterSpacing,
-                ),
-              );
-              painter.layout(maxWidth: contentWidth);
-              h += painter.height;
-            }
-          }
-        }
-      }
-
-      h += vertPad * 2;
-      return h;
     }
 
     double measureBackgroundVocalHeight(LyricLine line) {
@@ -1862,18 +1809,9 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
 
     for (int i = 0; i < lines.length; i++) {
       offsets.add(currentOffset);
-      final preciseSyncMeasure =
-          lines[i] is SyncLyricLine &&
-          config.displayMode != LyricDisplayMode.lineByLine;
-      final hAsMain = preciseSyncMeasure
-          ? measureSyncLine(lines[i] as SyncLyricLine, true)
-          : measureLine(lines[i], true);
-      heights.add(hAsMain);
-      final hAsSub = preciseSyncMeasure
-          ? measureSyncLine(lines[i] as SyncLyricLine, false)
-          : measureLine(lines[i], false);
+      heights.add(measureRenderedLine(lines[i], true));
       backgroundVocalHeights.add(measureBackgroundVocalHeight(lines[i]));
-      currentOffset += hAsSub;
+      currentOffset += measureRenderedLine(lines[i], false);
     }
 
     _cachedOffsets = offsets;
@@ -2159,6 +2097,32 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
         toIndex: toIndex,
       ),
     );
+  }
+
+  /// 目标行整行是否已在视口外：阶梯跳变对视口外的目标相当于硬切，
+  /// 这种情况改走平滑滚动把焦点接回来。
+  bool _isLineOutsideViewport(int lineIndex) {
+    final offsets = _cachedOffsets;
+    final heights = _cachedHeights;
+    if (!scrollController.hasClients ||
+        offsets == null ||
+        heights == null ||
+        lineIndex < 0 ||
+        lineIndex >= offsets.length ||
+        lineIndex >= heights.length) {
+      return false;
+    }
+    final position = scrollController.position;
+    final topPadding = lyricListTopPadding(
+      viewportHeight: position.viewportDimension,
+      centerVertically: widget.centerVertically,
+      enableEdgeSpacer: widget.enableEdgeSpacer,
+      alignment: widget.currentLineAlignment,
+    );
+    final lineTop = topPadding + offsets[lineIndex];
+    final lineBottom = lineTop + heights[lineIndex];
+    return lineBottom <= position.pixels ||
+        lineTop >= position.pixels + position.viewportDimension;
   }
 
   double? _targetScrollOffsetFor(int lineIndex) {
@@ -2478,11 +2442,20 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
           _staggerTargetOffset(request.lineIndex) ??
           _targetScrollOffsetFor(request.lineIndex);
       if (staggerTarget != null) {
-        _staggerScrollTo(
-          staggerTarget,
-          clearPendingStagger: request.lineIndex == _mainLine,
-        );
-        _scrollState = LyricScrollState.idle;
+        if (_isLineOutsideViewport(request.lineIndex)) {
+          _animateTo(staggerTarget);
+          // 离屏恢复指向主行时清掉待处理标志，否则后续 _scrollToCurrent
+          // 会把当前行当成交错请求，可能跳动而不是平滑跟随。
+          if (request.lineIndex == _mainLine) {
+            _pendingStaggerScroll = false;
+          }
+        } else {
+          _staggerScrollTo(
+            staggerTarget,
+            clearPendingStagger: request.lineIndex == _mainLine,
+          );
+          _scrollState = LyricScrollState.idle;
+        }
         return;
       }
     }
@@ -2554,6 +2527,23 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
     if (originalIndex >= 0) {
       _seekToLyricLine(originalIndex);
     }
+  }
+
+  double _lineGapSecondsFor(int lineIndex) {
+    final lines = widget.lyric.lines;
+    if (lineIndex <= 0 || lineIndex >= lines.length) return 0.0;
+    var previousIndex = lineIndex - 1;
+    while (previousIndex >= 0 && _isLineBlankFiltered(lines[previousIndex])) {
+      previousIndex--;
+    }
+    if (previousIndex < 0) return 0.0;
+    final current = lines[lineIndex];
+    final previous = lines[previousIndex];
+    return lyricGapSecondsForLine(
+      lineStart: current.start,
+      previousStart: previous.start,
+      previousLength: previous.length,
+    );
   }
 
   /// 判断一行是否已被 blankMetadataLines 清空（不需要渲染）
@@ -3013,7 +3003,12 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
     final nextDepartingBackgroundVocalLines = resetVoiceLayout
         ? <int>{}
         : <int>{
-            ..._departingBackgroundVocalLines.where(nextGroupLines.contains),
+            ..._departingBackgroundVocalLines.where(
+              (index) => lyricBackgroundExitStillDeparting(
+                exitElapsedMs: _backgroundExitElapsedMs(index),
+                inGroup: nextGroupLines.contains(index),
+              ),
+            ),
             ...leftGroupBg,
             ...crowdedBg,
           };
@@ -3093,6 +3088,8 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
         _scrollState = LyricScrollState.idle;
       }
     });
+    // 停车期间行切换也要把位置驱动拉起来，否则新句的逐字高亮不会走。
+    _syncSharedLyricTicker();
 
     if (startBackgroundVocalExit && _departingBackgroundVocalLines.isNotEmpty) {
       _collapseDepartingBackgroundVocal();
@@ -3246,7 +3243,7 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
                     child: ListView.builder(
                       key: const ValueKey('lyric_list_view_inner'),
                       controller: scrollController,
-                      addAutomaticKeepAlives: true, // 改为 true，保持 Widget 状态
+                      addAutomaticKeepAlives: true, // 保持 Widget 状态
                       // 每行单独成层：只有正在唱的那行每帧重画，其它行由引擎复用。
                       addRepaintBoundaries: true,
                       scrollCacheExtent: ScrollCacheExtent.pixels(
@@ -3326,6 +3323,7 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
                             accelerateTailHighlight:
                                 i == _tailHighlightCatchUpLine,
                             staggerDelay: staggerDelay,
+                            lineGapSeconds: _lineGapSecondsFor(i),
                             jumpTriggerId: _jumpTriggerId,
                             jumpDeltaY: _jumpDeltaY,
                             isUserScrolling: userIsDragging,
@@ -3413,6 +3411,15 @@ class _VerticalLyricScrollViewState extends State<_VerticalLyricScrollView>
     LyricsLineWidget.clearBlurFilterCache();
     super.dispose();
   }
+}
+
+/// 每行逐字特效的合并词表与中位时长：换歌词才失效，逐帧查表不再现拼列表。
+class _LineEffectTiming {
+  const _LineEffectTiming(this.line, this.words, this.medianDuration);
+
+  final SyncLyricLine line;
+  final List<SyncLyricWord> words;
+  final Duration medianDuration;
 }
 
 /// 歌词区上下边缘渐隐遮罩。

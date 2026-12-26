@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
+import 'package:dio/io.dart';
 import 'package:path/path.dart' as p;
 import 'package:pure_music/core/app_http.dart';
 import 'package:pure_music/core/log/log_format.dart';
@@ -531,43 +532,54 @@ class UpdateInstaller {
     );
 
     // 校验值只取官方清单的 sha256（或官方源上的独立校验文件），与安装包
-    // 下载线路无关；代理只传输安装包，不能改写这里的期望值。
-    final expectedSha = await _resolveExpectedSha256ForDownload(
-      info: info,
-      portableBuild: portableBuild,
-      cancelToken: cancelToken,
-    );
-    final expectedSize = info.downloadSize(portableBuild: portableBuild);
-
+    // 下载线路无关；下载代理仅作用于 HTTP 传输，不改期望值。
+    final proxy = AppPreference.instance.downloadProxy;
+    final customProxy = proxy != null && proxy.isNotEmpty ? proxy : null;
+    final dio = _buildDio(customProxy);
     try {
-      final savePath = await runUpdateDownloadAttempts<String>(
-        candidates: candidates,
-        attempt: (candidate) => _downloadCandidate(
-          candidate: candidate,
-          tagName: info.tagName,
-          expectedSha: expectedSha,
-          expectedSize: expectedSize,
-          cancelToken: cancelToken,
-          onProgress: onProgress,
-          onPhase: onPhase,
-        ),
-        onFailure: (failure) {
-          log.update.warn(
-            'legacy',
-            '[UpdateInstaller] 下载线路失败：${failure.candidate.label} '
-            '${failure.detail}',
-            fields: {
-              'source': failure.candidate.source.name,
-              'host': failure.candidate.host,
-              'reason': failure.reason.name,
-              if (failure.statusCode != null) 'status': failure.statusCode,
-            },
-          );
-        },
+      final expectedSha = await _resolveExpectedSha256ForDownload(
+        info: info,
+        portableBuild: portableBuild,
+        cancelToken: cancelToken,
+        dio: dio,
       );
-      return savePath;
-    } on UpdateDownloadAggregateException catch (error) {
-      throw UpdateInstallException(error.message);
+      final expectedSize = info.downloadSize(portableBuild: portableBuild);
+
+      try {
+        final savePath = await runUpdateDownloadAttempts<String>(
+          candidates: candidates,
+          attempt: (candidate) => _downloadCandidate(
+            candidate: candidate,
+            tagName: info.tagName,
+            expectedSha: expectedSha,
+            expectedSize: expectedSize,
+            cancelToken: cancelToken,
+            onProgress: onProgress,
+            onPhase: onPhase,
+            dio: dio,
+          ),
+          onFailure: (failure) {
+            log.update.warn(
+              'legacy',
+              '[UpdateInstaller] 下载线路失败：${failure.candidate.label} '
+              '${failure.detail}',
+              fields: {
+                'source': failure.candidate.source.name,
+                'host': failure.candidate.host,
+                'reason': failure.reason.name,
+                if (failure.statusCode != null) 'status': failure.statusCode,
+              },
+            );
+          },
+        );
+        return savePath;
+      } on UpdateDownloadAggregateException catch (error) {
+        throw UpdateInstallException(error.message);
+      }
+    } finally {
+      if (customProxy != null) {
+        _closeDioQuietly(dio);
+      }
     }
   }
 
@@ -580,6 +592,7 @@ class UpdateInstaller {
     required CancelToken cancelToken,
     required UpdateProgressCallback onProgress,
     required UpdatePhaseCallback onPhase,
+    required Dio dio,
   }) async {
     try {
       if (!isAllowedUpdateDownloadUrlForRoute(candidate.url)) {
@@ -601,6 +614,7 @@ class UpdateInstaller {
         expectedSize: expectedSize,
         cancelToken: cancelToken,
         onProgress: onProgress,
+        dio: dio,
       );
 
       final downloaded = File(savePath);
@@ -1089,6 +1103,7 @@ class UpdateInstaller {
     required UpdateChannel channel,
     required bool portableBuild,
     required CancelToken cancelToken,
+    required Dio dio,
   }) async {
     ensureUpdateHasChecksum(
       info: info,
@@ -1116,7 +1131,7 @@ class UpdateInstaller {
     }
 
     try {
-      final response = await AppHttp.instance.dio.get<String>(
+      final response = await dio.get<String>(
         checksumUrl,
         cancelToken: cancelToken,
         options: Options(
@@ -1150,6 +1165,7 @@ class UpdateInstaller {
     required UpdateInfo info,
     required bool portableBuild,
     required CancelToken cancelToken,
+    required Dio dio,
   }) async {
     try {
       final sha = await _resolveExpectedSha256(
@@ -1157,6 +1173,7 @@ class UpdateInstaller {
         channel: UpdateChannel.github,
         portableBuild: portableBuild,
         cancelToken: cancelToken,
+        dio: dio,
       );
       return sha;
     } on UpdateInstallException {
@@ -1249,6 +1266,7 @@ class UpdateInstaller {
     required int? expectedSize,
     required CancelToken cancelToken,
     required UpdateProgressCallback onProgress,
+    required Dio dio,
   }) async {
     final file = File(savePath);
     var startAt = await file.exists() ? await file.length() : 0;
@@ -1275,6 +1293,7 @@ class UpdateInstaller {
         useRange: useRange,
         cancelToken: cancelToken,
         onProgress: onProgress,
+        dio: dio,
       );
       if (!restart) return;
       await _deleteQuietly(savePath);
@@ -1282,6 +1301,36 @@ class UpdateInstaller {
       useRange = false;
     }
     throw UpdateInstallException('下载失败');
+  }
+
+  /// 按「下载代理」设置选择客户端：未配置时复用共享 [AppHttp.instance.dio]，
+  /// 配置了则构造带系统代理的专用实例，由调用方负责关闭。
+  static Dio _buildDio(String? proxy) {
+    if (proxy == null) {
+      return AppHttp.instance.dio;
+    }
+    final dio = Dio();
+    dio.httpClientAdapter = IOHttpClientAdapter(
+      createHttpClient: () {
+        final client = HttpClient();
+        client.findProxy = (uri) => 'PROXY $proxy';
+        return client;
+      },
+    );
+    return dio;
+  }
+
+  static void _closeDioQuietly(Dio dio) {
+    try {
+      dio.close(force: false);
+    } catch (error, trace) {
+      log.update.warn(
+        'legacy',
+        '[UpdateInstaller] 关闭下载客户端失败',
+        error: error,
+        stackTrace: trace,
+      );
+    }
   }
 
   static Future<bool> _transferUpdate({
@@ -1292,8 +1341,9 @@ class UpdateInstaller {
     required bool useRange,
     required CancelToken cancelToken,
     required UpdateProgressCallback onProgress,
+    required Dio dio,
   }) async {
-    final response = await AppHttp.instance.dio.get<ResponseBody>(
+    final response = await dio.get<ResponseBody>(
       url,
       cancelToken: cancelToken,
       options: Options(
@@ -1360,7 +1410,7 @@ class UpdateInstaller {
     try {
       await for (final chunk in stream) {
         await handle.writeFrom(chunk);
-        received += chunk.length;
+        received += chunk.length.toInt();
         onProgress(received, total);
       }
     } finally {

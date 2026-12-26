@@ -9,6 +9,7 @@ class AppPreference {
   /// `Triangle-Wave/Pure-music`，Gitee 为 `qingyueyin/Pure-music`。
   static const giteeUpdateRepoSlug = 'qingyueyin/Pure-music';
 
+  static const _playbackPositionCheckpointFile = 'playback_position.json';
   static const defaultUpdateCheckUrls = [
     'https://raw.githubusercontent.com/$defaultUpdateRepoSlug/main/update/version.json',
   ];
@@ -102,6 +103,7 @@ class AppPreference {
   String? updateChannel;
   UpdateDownloadRoute updateDownloadRoute = UpdateDownloadRoute.auto;
   bool autoCheckUpdate = true;
+  String? downloadProxy;
   String? lastUpdateCheckTime;
   String? lastSeenUpdateTag;
   List<String> updateCheckUrls = List.of(defaultUpdateCheckUrls);
@@ -285,6 +287,7 @@ class AppPreference {
       prefMap['autoCheckUpdate'],
       defaultValue: true,
     );
+    downloadProxy = _normalizedNullableString(prefMap['downloadProxy']);
     lastUpdateCheckTime = _normalizedNullableString(
       prefMap['lastUpdateCheckTime'],
     );
@@ -341,6 +344,7 @@ class AppPreference {
         'updateChannel': updateChannel,
         'updateDownloadRoute': updateDownloadRoute.name,
         'autoCheckUpdate': autoCheckUpdate,
+        'downloadProxy': downloadProxy,
         'lastUpdateCheckTime': lastUpdateCheckTime,
         'lastSeenUpdateTag': lastSeenUpdateTag,
         'updateCheckUrls': updateCheckUrls,
@@ -435,10 +439,96 @@ class AppPreference {
         final prefJson = await File(playbackPrefPath).readAsString();
         final prefMap = json.decode(prefJson);
         instance.playbackPref = PlaybackPreference.fromMap(prefMap);
+        await instance._applyPlaybackPositionCheckpoint(playbackPrefPath);
       }
     } catch (err, trace) {
       log.settings.error('legacy', err.toString(), stackTrace: trace);
     }
+  }
+
+  Future<void> _playbackCheckpointQueue = Future.value();
+
+  Future<void> _enqueuePlaybackCheckpoint(
+    Future<void> Function() operation,
+  ) {
+    final queued = _playbackCheckpointQueue.then((_) => operation());
+    final settled = queued.catchError((Object err, StackTrace trace) {
+      log.settings.error('legacy', err.toString(), stackTrace: trace);
+    });
+    _playbackCheckpointQueue = settled;
+    return settled;
+  }
+
+  Future<void> savePlaybackPositionCheckpoint({
+    required String audioPath,
+    required double positionSeconds,
+  }) {
+    return _enqueuePlaybackCheckpoint(() async {
+      try {
+        if (instance.playbackPref.lastAudioPath == audioPath) {
+          instance.playbackPref.lastPositionSeconds = positionSeconds;
+        }
+        final settingsDir = await getSettingsDir();
+        final checkpointPath = path.join(
+          settingsDir.path,
+          _playbackPositionCheckpointFile,
+        );
+        await writeTextFileAtomically(
+          checkpointPath,
+          json.encode({
+            'audioPath': audioPath,
+            'positionSeconds': positionSeconds,
+          }),
+        );
+      } catch (err, trace) {
+        log.settings.error('legacy', err.toString(), stackTrace: trace);
+      }
+    });
+  }
+
+  Future<void> clearPlaybackPositionCheckpoint() {
+    return _enqueuePlaybackCheckpoint(() async {
+      try {
+        final settingsDir = await getSettingsDir();
+        final checkpoint = File(
+          path.join(settingsDir.path, _playbackPositionCheckpointFile),
+        );
+        if (await checkpoint.exists()) {
+          await checkpoint.delete();
+        }
+      } catch (err, trace) {
+        log.settings.error('legacy', err.toString(), stackTrace: trace);
+      }
+    });
+  }
+
+  Future<void> _applyPlaybackPositionCheckpoint(
+    String playbackPrefPath,
+  ) async {
+    final settingsDir = await getSettingsDir();
+    final checkpoint = File(
+      path.join(settingsDir.path, _playbackPositionCheckpointFile),
+    );
+    if (!await checkpoint.exists()) return;
+    final playbackFile = File(playbackPrefPath);
+    if (!await playbackFile.exists()) return;
+    if (!(await checkpoint.stat()).modified.isAfter(
+      (await playbackFile.stat()).modified,
+    )) {
+      return;
+    }
+    final map = json.decode(await checkpoint.readAsString());
+    if (map is! Map<String, dynamic>) return;
+    final audioPath = map['audioPath'];
+    final positionSeconds = map['positionSeconds'];
+    if (audioPath is! String ||
+        audioPath != instance.playbackPref.lastAudioPath ||
+        positionSeconds is! num ||
+        !positionSeconds.isFinite ||
+        positionSeconds <= 0) {
+      return;
+    }
+    instance.playbackPref.lastPositionSeconds = positionSeconds.toDouble();
   }
 
   static Future<void> read() async {

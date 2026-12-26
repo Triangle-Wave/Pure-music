@@ -1184,6 +1184,36 @@ class _MonetControlsSwitchState extends State<_MonetControlsSwitch> {
   }
 }
 
+class _DuetModeSwitch extends StatefulWidget {
+  const _DuetModeSwitch();
+
+  @override
+  State<_DuetModeSwitch> createState() => _DuetModeSwitchState();
+}
+
+class _DuetModeSwitchState extends State<_DuetModeSwitch> {
+  final nowPlayingPagePref = AppPreference.instance.nowPlayingPagePref;
+
+  Future<void> _setEnabled(bool value) async {
+    setState(() => nowPlayingPagePref.showLyricDuet = value);
+    LyricViewController.instance.showLyricDuet = value;
+    LyricViewController.instance.triggerRebuild();
+    await AppPreference.instance.save();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SettingsTile(
+      description: '对唱模式（实验）',
+      subtitle: '播放页内歌词按歌手标签分角色显示',
+      action: Switch(
+        value: nowPlayingPagePref.showLyricDuet,
+        onChanged: _setEnabled,
+      ),
+    );
+  }
+}
+
 class _GlowEffectSwitch extends StatefulWidget {
   const _GlowEffectSwitch();
 
@@ -1829,7 +1859,7 @@ class _HsvPainter extends CustomPainter {
   bool shouldRepaint(_HsvPainter old) => old.hsv != hsv;
 }
 
-/// 色相选择条
+/// 色相选择条（0–360 度）
 class _HueSlider extends StatelessWidget {
   final double hue;
   final ValueChanged<double> onChanged;
@@ -2235,11 +2265,10 @@ class _DesktopLyricPreview extends StatelessWidget {
     );
   }
 
-  List<Shadow>? _strokeShadows(Color played) {
-    if (!AppSettings.instance.desktopEnableStroke) return null;
-    final outlineColor = shouldUseLightDesktopLyricOutline(played)
-        ? Colors.white.withValues(alpha: 0.55)
-        : Colors.black.withValues(alpha: 0.85);
+  List<Shadow>? _strokeShadows() {
+    final settings = AppSettings.instance;
+    if (!settings.desktopEnableStroke) return null;
+    final outlineColor = Color(settings.desktopStrokeColor.toUnsigned(32));
     return [
       for (final (dx, dy) in const [
         (1.0, 0.0),
@@ -2264,7 +2293,7 @@ class _DesktopLyricPreview extends StatelessWidget {
   List<Widget> _lineChildren(Color color) {
     final settings = AppSettings.instance;
     final vertical = settings.desktopUseVerticalDisplayMode;
-    final shadows = _strokeShadows(color);
+    final shadows = _strokeShadows();
     final mainStyle = _previewStyle(
       color,
       settings.desktopLyricFontSize,
@@ -2301,7 +2330,7 @@ class _DesktopLyricPreview extends StatelessWidget {
   List<Widget> _nextLineChildren(Color color) {
     final settings = AppSettings.instance;
     final vertical = settings.desktopUseVerticalDisplayMode;
-    final shadows = _strokeShadows(color);
+    final shadows = _strokeShadows();
     final mainStyle = _previewStyle(
       color,
       settings.desktopLyricFontSize,
@@ -4047,6 +4076,7 @@ void syncDesktopLyricConfig(BuildContext context) {
         : settings.desktopLyricTextAlign.clamp(0, 2).toInt(),
     lyricAnimation: settings.desktopLyricAnimation.index,
     enableStroke: settings.desktopEnableStroke,
+    strokeColor: settings.desktopStrokeColor,
     backgroundOpacity: settings.desktopBackgroundOpacity,
     playedColor: colors.played.toARGB32(),
     unplayedColor: colors.unplayed.toARGB32(),
@@ -4064,6 +4094,7 @@ void syncDesktopLyricConfig(BuildContext context) {
     multiLineAnimation: settings.desktopMultiLineAnimation.index,
     hidePlayedLines: settings.desktopHidePlayedLines,
     fontOpacity: settings.desktopFontOpacity,
+    duetMode: settings.desktopDuetMode,
   );
 }
 
@@ -4764,6 +4795,8 @@ class _LyricEffectGroup extends StatelessWidget {
       children: const [
         SettingsSectionHeader('显示效果'),
         SizedBox(height: 4.0),
+        _DuetModeSwitch(),
+        SizedBox(height: 16.0),
         _GlowEffectSwitch(),
         SizedBox(height: 16.0),
         _RubyPositionSetting(),
@@ -4937,6 +4970,18 @@ class _DesktopBasicGroupState extends State<_DesktopBasicGroup>
               ),
             ),
           ),
+          const SizedBox(height: 16),
+          // 对唱模式：渲染侧未实现，暂不展示开关
+          // SettingsTile(
+          //   description: '对唱模式',
+          //   subtitle: '识别「歌手：」前缀，拆分为主/次文本分角色显示',
+          //   action: Switch(
+          //     value: settings.desktopDuetMode,
+          //     onChanged: (v) => updateDesktopLyricConfig(
+          //       () => settings.desktopDuetMode = v,
+          //     ),
+          //   ),
+          // ),
         ],
       ],
     );
@@ -5268,6 +5313,17 @@ class _DesktopWindowGroupState extends State<_DesktopWindowGroup>
         ),
         const SizedBox(height: 16),
         SettingsTile(
+          description: '启动时恢复上次状态',
+          subtitle: '上次退出时开着，启动后自动开启',
+          action: Switch(
+            value: settings.desktopLyricRestoreOnLaunch,
+            onChanged: (v) => updateDesktopLyricConfig(
+              () => settings.desktopLyricRestoreOnLaunch = v,
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        SettingsTile(
           description: '置顶显示',
           action: Switch(
             value: settings.desktopEnablePinTop,
@@ -5316,8 +5372,33 @@ class _DesktopStyleGroupState extends State<_DesktopStyleGroup>
             ),
           ),
         ),
+        if (settings.desktopEnableStroke) ...[
+          const SizedBox(height: 16),
+          _DesktopColorSetting(
+            label: '描边颜色',
+            color: settings.desktopStrokeColor,
+            opacity: ((settings.desktopStrokeColor >> 24) & 0xFF) / 255.0,
+            onPickColor: _pickStrokeColor,
+          ),
+        ],
       ],
     );
+  }
+
+  Future<void> _pickStrokeColor() async {
+    final current = settings.desktopStrokeColor;
+    final result = await showDialog<_DesktopColorResult>(
+      context: context,
+      builder: (context) => _DesktopColorPickerDialog(
+        initialColor: Color(current.toUnsigned(32)),
+        initialOpacity: ((current >> 24) & 0xFF) / 255.0,
+        label: '选择描边颜色',
+      ),
+    );
+    if (!mounted || result == null) return;
+    final alpha = (result.opacity * 255).round().clamp(0, 255);
+    final argb = (alpha << 24) | (result.color.toARGB32() & 0x00FFFFFF);
+    updateDesktopLyricConfig(() => settings.desktopStrokeColor = argb);
   }
 
   List<Widget> _styleSliderTiles() {
