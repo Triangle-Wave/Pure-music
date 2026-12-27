@@ -5,9 +5,23 @@ description: Pure Music 更新日志，自 2.0.0 起按版本折叠。
 
 # 更新日志
 
-从 **2.0.0** 起。每个版本默认折叠，点版本号展开。最新：**2.4.0**。
+从 **2.0.0** 起。每个版本默认折叠，点版本号展开。最新：**2.4.3**。
 
 完整发布页：[GitHub](https://github.com/Triangle-Wave/Pure-music/releases)（未配置 Gitee 镜像）
+
+<details>
+<summary><strong>2.4.3</strong></summary>
+
+**先看这些**
+
+- 修复年度报告中「高光之日」与「年度证书」页在周日打开时空白的问题，并修正高光日期的星期显示
+
+**统计**
+
+- 当周最忙一天为周日时，「高光之日」与「年度证书」两页均可正常显示
+- 高光日期的星期标签与实际日期对应
+
+</details>
 
 <details>
 <summary><strong>2.4.0</strong></summary>
