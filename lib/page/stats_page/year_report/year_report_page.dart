@@ -1003,7 +1003,8 @@ class _YearReportPageState extends State<YearReportPage>
         ),
         const SizedBox(height: Spacing.sm),
         Text(
-          weekdayLabel(day.day.weekday),
+          // Dart weekday 1=周一…7=周日，转成 weekdayLabel 的 0=周日…6=周六
+          weekdayLabel(day.day.weekday % 7),
           style: TextStyle(fontSize: _Yr.meta, color: scheme.onSurfaceVariant),
         ),
         const SizedBox(height: Spacing.xl),
@@ -1565,7 +1566,8 @@ class _Certificate extends StatelessWidget {
             (
               '高光之日',
               '${day.day.month} 月 ${day.day.day} 日 · '
-                  '${weekdayLabel(day.day.weekday)}',
+                  // Dart weekday 1=周一…7=周日，转成 weekdayLabel 的 0=周日…6=周六
+                  '${weekdayLabel(day.day.weekday % 7)}',
               '${day.plays} 次',
             ),
         ];
